@@ -323,6 +323,38 @@ local function auctionPrice(itemID, link)
   return price, type(age) == "number" and age or nil
 end
 
+-- Prices of everything recipes make or use, for the page's Craft view. The helper lists those items in Notes.lua
+-- (BagBoardNotes.priceIDs, from its recipe list); each is one lookup in Auctionator's own table. Auctionator keeps
+-- one price list per ruleset and faction (one auction house), so they are stored once for all characters of a
+-- faction: DB.prices[priceKey()] = { at = time, n = count, p = { [itemID] = copper },
+-- age = { [itemID] = days since Auctionator saw it }, v = { [itemID] = copper at a merchant } }. Auctionator learns
+-- the merchant prices when a merchant window is open (items in unlimited supply only, per piece, can be a fraction).
+local function priceKey()
+  local realm = (C and C.realm) or ""
+  return (realm ~= "" and (realm .. " ") or "") .. ((C and C.faction) or "")
+end
+local function scanPrices()
+  if not C then return end
+  local all = _G.BagBoardNotes
+  local ids = type(all) == "table" and type(all.priceIDs) == "table" and all.priceIDs
+  if not (ids and auctionatorAPI()) then return end
+  local api = auctionatorAPI()
+  local p, age, v, n = {}, {}, {}, 0
+  for _, itemID in ipairs(ids) do
+    if type(itemID) == "number" then
+      local price, days = auctionPrice(itemID)
+      if price then
+        p[itemID], age[itemID], n = price, days, n + 1
+      end
+      local vendor = plain(try(api.GetVendorPriceByItemID, ADDON, itemID))
+      if type(vendor) == "number" and vendor > 0 then v[itemID] = math.floor(vendor * 100 + 0.5) / 100 end
+    end
+  end
+  DB.prices = type(DB.prices) == "table" and DB.prices or {}
+  DB.prices[priceKey()] = { at = time(), p = p, age = age, v = v, n = n }
+  C.prices = nil      -- where version 0.9.0 kept them, per character
+end
+
 local function describeItem(itemID, seen)
   local getInfo = C_Item and C_Item.GetItemInfo
   local name, _, quality, itemLevel, minLevel, itemType, subType, stack, equipLoc, _, sellPrice,
@@ -597,6 +629,9 @@ local function sync()
     return
   end
   pcall(scan)
+  pcall(scanPrices)
+  -- An open profession window is read a second after it opens; reading it here too keeps a quick sync from missing it.
+  pcall(scanRecipes)
   ReloadUI()
 end
 
@@ -973,6 +1008,10 @@ SlashCmdList["BAGBOARD"] = function(msg)
     for _ in pairs(myNotes() or {}) do notes = notes + 1 end
     out(notes .. " notes for this character loaded from the page.")
     if C and not C.bankUpdated then out("open your bank once so the page can show it.") end
+    local prices = DB and type(DB.prices) == "table" and DB.prices[priceKey()]
+    if type(prices) == "table" then
+      out((prices.n or 0) .. " auction prices of recipe materials and products, for the page's Craft view.")
+    end
     if DB and DB.lastError then out("last error: " .. DB.lastError) end
     local version, build = addonVersion()
     out("version " .. (version or "?") .. (build and (", build " .. build) or ", no build stamp"))
@@ -1043,6 +1082,7 @@ function handlers.PLAYER_LOGIN()
   end
   requestScan(2)
   C_Timer.After(5, function() pcall(buildQuestIndex) end)
+  C_Timer.After(8, function() pcall(scanPrices) end)
 end
 
 -- No scan at PLAYER_LOGOUT: the client has already dropped the character's data by then, and the scan
@@ -1062,6 +1102,8 @@ function handlers.MERCHANT_CLOSED()
   buyback = nil
   sellAllowed = {}
 end
+-- Auctionator has just scanned, or at least looked at, the auction house.
+function handlers.AUCTION_HOUSE_CLOSED() C_Timer.After(1, function() pcall(scanPrices) end) end
 function handlers.TRADE_SKILL_SHOW() requestRecipeScan() end
 function handlers.TRADE_SKILL_LIST_UPDATE() requestRecipeScan() end
 function handlers.NEW_RECIPE_LEARNED() requestRecipeScan() end

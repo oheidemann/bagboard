@@ -30,6 +30,7 @@
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
   button:focus-visible, select:focus-visible, input:focus-visible, th:focus-visible, summary:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
   label.check { color: var(--muted); display: inline-flex; gap: 5px; align-items: center; }
+  label.check.off { opacity: .45; }
   .hidden { display: none !important; }
   .sub { color: var(--muted); font-size: 12px; }
   .name { font-weight: 600; }
@@ -203,6 +204,32 @@
   button.use.step img { width: 18px; height: 18px; border-radius: 3px; display: block; }
   tr.via td { color: var(--muted); font-size: 12px; padding-top: 14px; padding-bottom: 2px; border-bottom: 0; }
 
+  /* ---------- Craft dialog ---------- */
+  dialog#craft { width: 1600px; }
+  #craft .tools { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 0 0 10px; }
+  #craft .tools label { margin: 0; font-weight: normal; }
+  #craft th[data-csort] { cursor: pointer; }
+  #craft th[data-csort]:hover { color: var(--text); }
+  #craft th[aria-sort=ascending], #craft th[aria-sort=descending] { color: var(--gold); box-shadow: inset 0 -2px var(--gold); }
+  #craft td { vertical-align: top; }
+  #craft th.group { text-align: center; padding-bottom: 4px; }
+  #craft .sep { border-left: 1px solid var(--line); }
+  #craft .goes { display: inline-flex; align-items: center; gap: 6px; }
+  #craft a.name { color: inherit; }
+  button.linkish { background: none; border: 0; padding: 0; color: var(--info); font-size: 12px; cursor: pointer; }
+  button.linkish:hover { text-decoration: underline; }
+  #craft-plan h3 { margin: 16px 0 6px; }
+  #craft-plan h3:first-child { margin-top: 4px; }
+  #craft-plan ol { margin: 0; padding-left: 22px; }
+  #craft-plan li { margin: 3px 0; }
+  #craft-plan li .sub { margin-left: 6px; }
+  #craft-plan a { color: var(--info); }
+  #craft-plan table { margin-top: 4px; width: auto; min-width: 0; }
+  #craft-plan td { padding: 3px 14px 3px 0; border: 0; }
+  .loss { color: var(--bad); }
+  .gain { color: var(--good); }
+  #recipes td.price { white-space: nowrap; }
+
   /* ---------- Settings dialog ---------- */
   #set-sources, #twink-rows { list-style: none; margin: 0; padding: 0; }
   #set-sources li { display: flex; gap: 12px; padding: 5px 0; border-bottom: 1px solid var(--line); }
@@ -244,6 +271,7 @@
   <span class="spacer"></span>
   <span class="stat" id="status" title="Not connected."><span class="dot"></span></span>
   <button id="connect" class="primary">Connect file</button>
+  <button id="craft-open" class="hidden" title="What the character's materials can be made into, with auction prices">Craft</button>
   <button id="twinks-open" class="hidden" title="Which profession gets an item first, and which character gets a profession's materials">Priority</button>
   <button id="settings-open" title="Where the game and the addon's data file are">Settings</button>
 </header>
@@ -269,7 +297,7 @@
   <p class="hint" id="recipes-sub"></p>
   <p class="links" id="recipes-links"></p>
   <div class="scroll"><table>
-    <thead><tr><th>Recipe</th><th class="num">Needs</th><th class="num">Yellow</th><th class="num">Green</th><th class="num">Grey</th><th>For your characters</th></tr></thead>
+    <thead><tr><th>Recipe</th><th class="num">Needs</th><th class="num" title="What it makes, at the lowest price Auctionator saw, for one go of the recipe">Price</th><th class="num">Yellow</th><th class="num">Green</th><th class="num">Grey</th><th>For your characters</th></tr></thead>
     <tbody id="recipes-rows"></tbody>
   </table></div>
   <div class="actions">
@@ -277,6 +305,41 @@
     <button id="recipes-back" hidden>Back</button>
     <button id="recipes-close" class="primary" autofocus>Close</button>
   </div>
+</dialog>
+
+<dialog id="craft" class="wide" aria-labelledby="craft-title">
+  <h2 id="craft-title"></h2>
+  <p class="hint" id="craft-sub"></p>
+  <div class="tools">
+    <select id="craft-prof" aria-label="Profession"></select>
+    <select id="craft-who" aria-label="Made by">
+      <option value="any">Made by any of your characters</option>
+      <option value="me">Made by this character</option>
+      <option value="all">All recipes, also of professions nobody has</option>
+    </select>
+    <label class="check" title="As if bags and banks were empty"><input type="checkbox" id="craft-nostock"> Ignore our materials</label>
+    <label class="check" title="Only what needs nothing bought"><input type="checkbox" id="craft-ready"> All materials at hand</label>
+    <select id="craft-learned" aria-label="Product recipe" title="Which recipes count for the product. Trainer recipes count as learnable."><option value="any">Product: also not learnable yet</option><option value="learned">Product: known</option><option value="now">Product: known & learnable</option><option value="soon">Product: learnable within +25</option></select>
+    <select id="craft-learned-steps" aria-label="Recipes in between" title="Which recipes may make materials in between. The rest is bought."><option value="any">Steps: also not learnable yet</option><option value="learned">Steps: known</option><option value="now">Steps: known & learnable</option><option value="soon">Steps: learnable within +25</option></select>
+    <label class="check" title="Also show products that cannot be auctioned"><input type="checkbox" id="craft-bound"> Soulbound products</label>
+  </div>
+  <div class="scroll"><table>
+    <thead><tr><th rowspan="2" data-csort="name" tabindex="0">Product</th>
+      <th rowspan="2" class="num" data-csort="price" tabindex="0" title="Auction price minus the 5% cut, or the merchant price if higher">Sells for</th>
+      <th colspan="2" class="group sep" title="Everything bought">Materials only</th>
+      <th colspan="4" class="group sep" id="craft-prodhead">Using stock</th>
+      <th rowspan="2" class="sep" data-csort="skill" tabindex="0">Who can make it</th></tr>
+      <tr><th class="num sep" data-csort="buyall" tabindex="0" title="All materials bought, at a merchant or the auction house">Costs</th>
+      <th class="num" data-csort="buyprofit" tabindex="0" title="Sells for minus costs">Profit</th>
+      <th class="num sep" data-csort="goes" tabindex="0" title="How often your materials last: until the first runs out, and the last. Merchant goods don't count.">Min / Max #</th>
+      <th class="num" data-csort="cost" tabindex="0" title="What to buy for Min # and Max # crafts">Costs</th>
+      <th class="num" data-csort="profit" tabindex="0" title="Sells for minus costs, for Min # and Max # crafts">Profit</th>
+      <th class="num" data-csort="gain" tabindex="0" title="Profit minus what your materials would sell for">Markup</th></tr></thead>
+    <tbody id="craft-rows"></tbody>
+  </table></div>
+  <p id="craft-none" class="hint" hidden></p>
+  <div id="craft-plan" class="scroll" hidden></div>
+  <div class="actions"><button id="craft-back" hidden>Back to the list</button><button id="craft-close" class="primary">Close</button></div>
 </dialog>
 
 <dialog id="quests" class="wide" aria-labelledby="quests-title">
@@ -600,6 +663,12 @@ function wantedIds() {
   if (!c) return [];
   return Object.keys(c.items || {});
 }
+function adoptUses(res) {
+  state.recipeList = Object.assign(state.recipeList || {}, res.items);
+  state.made = Object.assign(state.made || {}, res.made);            // item ID -> { name, recipes }: what the recipes make, where other recipes use that
+  state.reagents = Object.assign(state.reagents || {}, res.reagents); // recipe (spell) ID -> [[item ID, count], ...]: all its materials
+  state.itemInfo = Object.assign(state.itemInfo || {}, res.info);     // item ID -> [name, quality, cannot be traded (1), merchant price]
+}
 async function fetchUses() {
   clearTimeout(usesTimer);
   if (!SERVED) return;
@@ -609,11 +678,11 @@ async function fetchUses() {
     let res;
     for (let i = 0; i < ids.length; i += 400) {      // in parts: the address of a request has a limit
       res = await (await fetch("/uses?ids=" + ids.slice(i, i + 400).join(","))).json();
-      state.recipeList = Object.assign(state.recipeList || {}, res.items);
-      state.made = Object.assign(state.made || {}, res.made);      // item ID -> { name, recipes }: what the recipes make, where other recipes use that
+      adoptUses(res);
     }
     state.recipeInfo = res;      // pending, error, skills (profession names), version, count
     render();
+    loadBook().then(book => { if (book && sheet === $("craft")) renderCraft(); });
     if (res.pending) usesTimer = setTimeout(fetchUses, 4000);
   } catch (e) {}
 }
@@ -951,12 +1020,14 @@ function openTwinks() {
 // a = "auto", see apply_recommendations() in the helper). The page shows them and why (state.reasons).
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function money(copper) {
+  copper = Math.round(copper || 0);
   if (!copper) return "";
   const g = Math.floor(copper / 10000), s = Math.floor(copper % 10000 / 100), c = copper % 100;
   return (g ? g + "g " : "") + (g || s ? s + "s " : "") + c + "c";
 }
 // Money with the game's coin icons (from Wowhead's icon host). If an icon does not load, the letter stays.
 function moneyHtml(copper) {
+  copper = Math.round(copper || 0);
   if (!copper) return "";
   const g = Math.floor(copper / 10000), sv = Math.floor(copper % 10000 / 100), c = copper % 100;
   const coin = (n, kind, letter) => `${n}<img class="coin" src="https://wow.zamimg.com/images/icons/money-${kind}.gif" alt="${letter}" onerror="this.replaceWith(this.alt)">`;
@@ -977,6 +1048,27 @@ function charToUrl() {
     url.searchParams.set("char", state.charKey);
     history.replaceState(null, "", url);
   } catch (e) {}      // some browsers refuse this for pages opened as a file; the selection then just is not kept
+}
+// The Craft dialog too (?view=craft, and &plan=<recipe ID> while a plan is shown), so a reload opens it again.
+function urlParams(changes) {
+  try {
+    const url = new URL(location.href);
+    for (const [k, v] of Object.entries(changes)) if (v == null) url.searchParams.delete(k); else url.searchParams.set(k, v);
+    if (url.href !== location.href) history.replaceState(null, "", url);
+  } catch (e) {}
+}
+function craftToUrl() {
+  const open = sheet === $("craft");
+  urlParams({ view: open ? "craft" : null, plan: open && craftView ? craftView : null });
+}
+let urlViewDone = false;     // the dialog named in the address is opened once, with the first data
+function viewFromUrl() {
+  if (urlViewDone) return;
+  urlViewDone = true;
+  try {
+    const q = new URLSearchParams(location.search);
+    if (q.get("view") === "craft" && SERVED) openCraft(q.get("plan"));
+  } catch (e) {}
 }
 function ago(ts) {
   if (!ts) return "never";
@@ -1190,6 +1282,7 @@ let sheet = null, sheetFrom = null;
 function openSheet(dialog) {
   sheetFrom = document.activeElement;
   sheet = dialog;
+  craftToUrl();
   $("shade").hidden = false;
   dialog.show();
   const close = dialog.querySelector(".actions button.primary") || dialog.querySelector(".actions button");
@@ -1199,6 +1292,7 @@ function closeSheet() {
   if (!sheet) return;
   sheet.close();
   sheet = null;
+  craftToUrl();
   $("shade").hidden = true;
   if (sheetFrom && document.contains(sheetFrom)) sheetFrom.focus();
 }
@@ -1210,6 +1304,7 @@ function showRecipes(row, p, stepped) {
   // The profession as the dialog's own setting sees it. With indirect uses off, one that only uses the item a step on has nothing to list.
   p = profsFor(row.id, profSkills(), dialogIndirect)[p.id] || Object.assign({}, p, { recipes: [], via: [], onward: [], indirect: true });
   recipeNow = { row, p };
+  const priceCtx = state.book && Object.keys(state.book.recipes).length ? craftContext(state.charKey, "any") : null;
   $("recipes-back").hidden = !recipeTrail.length;
   const c = state.db.chars[profKey()], info = state.recipeInfo || {};
   const who = profKey() === state.charKey ? "This character" : profKey();
@@ -1244,7 +1339,7 @@ function showRecipes(row, p, stepped) {
     const colour = skillColour(r, p.rank);
     const know = !scanned.has(r.id) ? "" : learned.has(r.id) ? ", learned" : ", not learned";
     return `<tr><td>${r.makes ? `<a class="name" href="${WOWHEAD}item=${r.makes}" ${tip}>${esc(r.name)}</a>` : `<a class="name" href="${WOWHEAD}spell=${r.id}" ${noTip}>${esc(r.name)}</a>`}<div class="sub">${r.en && r.en !== r.name ? esc(r.en) + " · " : ""}${r.makes ? `<a class="recipelink" href="${WOWHEAD}spell=${r.id}" ${noTip}>recipe</a>` : ""}</div>${onward(r)}</td>
-      <td class="num">×${r.qty}</td><td class="num">${r.yellow}</td><td class="num">${greenAt(r)}</td><td class="num">${r.grey}</td>
+      <td class="num">×${r.qty}</td><td class="num price">${priceCellHtml(r, priceCtx)}</td><td class="num">${r.yellow}</td><td class="num">${greenAt(r)}</td><td class="num">${r.grey}</td>
       <td><div class="uses">${colour ? `<span class="use ${colour}">${p.others.length ? esc(profKey()) + ": " : ""}${COLOUR_WORDS[colour]}${know}</span>` : ""}${p.others.map(o => {
         const theirs = skillColour(r, o.rank);
         return `<span class="use ${theirs}">${esc(o.key)}: ${COLOUR_WORDS[theirs]}</span>`;
@@ -1262,7 +1357,7 @@ function showRecipes(row, p, stepped) {
       (who.length ? who.join(", ") : "No character has " + name) + ".";
   };
   $("recipes-rows").innerHTML = sorted(p.recipes).map(line).join("") + below.map(v =>
-    `<tr class="via"><td colspan="6" title="${esc(viaHint(v))}">Next in the chain · <a href="${WOWHEAD}item=${v.id}" ${tip}>${esc(v.name)}</a>${v.first.skill === p.id ? "" : ` (made with ${esc(profName(v.first.skill))})`} enables:</td></tr>` + sorted(v.recipes).map(line).join("")).join("");
+    `<tr class="via"><td colspan="7" title="${esc(viaHint(v))}">Next in the chain · <a href="${WOWHEAD}item=${v.id}" ${tip}>${esc(v.name)}</a>${v.first.skill === p.id ? "" : ` (made with ${esc(profName(v.first.skill))})`} enables:</td></tr>` + sorted(v.recipes).map(line).join("")).join("");
   $("recipes-links").innerHTML = `Look it up on Wowhead: <a href="${WOWHEAD}item=${row.id}" target="_blank" rel="noopener" data-wh-rename-link="false" data-disable-wowhead-tooltip="true">item page</a>
     <a href="${WOWHEAD}item=${row.id}#reagent-for" target="_blank" rel="noopener" data-wh-rename-link="false" data-disable-wowhead-tooltip="true">recipes that use it</a>
     <a href="${WOWHEAD}search?q=${encodeURIComponent(row.it.name || "")}" target="_blank" rel="noopener">search for the name</a>`;
@@ -1270,6 +1365,516 @@ function showRecipes(row, p, stepped) {
   $("recipes").querySelector(".scroll").scrollTop = 0;
   try { if (window.$WowheadPower && window.$WowheadPower.refreshLinks) window.$WowheadPower.refreshLinks(); } catch (e) {}
 }
+// ---------- Craft view and prices: what the materials make, following chains of recipes ----------
+// The addon asks Auctionator for the price of every item a recipe makes or uses (see scanPrices() in the addon):
+// the auction price and, where Auctionator saw it at a merchant, the merchant's price. Auctionator keeps one list
+// per auction house, that is per ruleset and faction, so the addon stores it once per faction:
+// BagBoardDB.prices[faction] = { at, n, p: { itemID: copper }, age, v: { itemID: copper at a merchant } }.
+const LEARN_SOON = 25;         // "learnable within +25"
+const AUCTION_CUT = 0.05;       // the auction house keeps 5% of the sale
+const CHAIN_DEPTH = 6;          // recipes in between, at most; a loop (transmutes back and forth) is cut off on the way
+function priceBook(key) {
+  const me = state.db.chars[key] || {}, book = state.db.prices && state.db.prices[(me.realm ? me.realm + " " : "") + (me.faction || "")];
+  return book && book.p ? book : null;
+}
+// The whole recipe graph from the helper (/craftbook): every recipe that makes an item, with all its materials.
+// Fetched once per recipe list.
+let bookLoading = null;
+function loadBook() {
+  if (!SERVED) return Promise.resolve(null);
+  const version = state.recipeInfo && state.recipeInfo.version;
+  if (state.book && state.book.version && (!version || state.book.version === version)) return Promise.resolve(state.book);
+  if (!bookLoading) bookLoading = fetch("/craftbook").then(res => res.json()).then(b => {
+    const makers = {}, users = {};
+    for (const r of Object.values(b.recipes || {})) {
+      (makers[r.makes] = makers[r.makes] || []).push(r);
+      for (const [id] of r.reagents) (users[id] = users[id] || []).push(r);
+    }
+    state.book = { version: b.version, recipes: b.recipes || {}, makers, users, info: b.info || {}, skills: b.skills || {} };
+    return state.book;
+  }).catch(() => null).finally(() => { bookLoading = null; });
+  return bookLoading;
+}
+function itemName(id) {
+  const info = (state.book && state.book.info[id]) || (state.itemInfo && state.itemInfo[id]), it = (state.db.chars[state.charKey].items || {})[id];
+  return (info && info[0]) || (it && it.name) || (state.made && state.made[id] && state.made[id].name) || "Item " + id;
+}
+// The characters that can send each other materials by mail: same realm and faction as the character shown.
+function mailGroup(key) {
+  const chars = state.db.chars, me = chars[key] || {};
+  return Object.keys(chars).filter(k => (chars[k].realm || "") === (me.realm || "") && (chars[k].faction || "") === (me.faction || ""))
+    .sort((a, b) => (b === key) - (a === key));
+}
+// Their materials in bags and bank: counts (item ID -> total) and holders (item ID -> [{ key, bags, bank }]).
+function groupStock(key) {
+  const counts = {}, holders = {};
+  for (const k of mailGroup(key)) {
+    const c = state.db.chars[k];
+    for (const id of new Set([...Object.keys(c.bags || {}), ...Object.keys(c.bank || {})])) {
+      const bags = (c.bags || {})[id] || 0, bank = (c.bank || {})[id] || 0;
+      if (!bags && !bank) continue;
+      counts[id] = (counts[id] || 0) + bags + bank;
+      (holders[id] = holders[id] || []).push({ key: k, bags, bank });
+    }
+  }
+  return { counts, holders };
+}
+// Everything the Craft view and the recipe dialog's prices work from, for the character shown and the characters
+// it can mail to. who: "me" (recipes of the character shown), "any" (of any of them), "all" (every recipe, also of
+// professions nobody has); learned: { final, steps }, which recipes count for the product and for the steps in
+// between: "learned" (known), "now" (known or learnable), "soon" (learnable within LEARN_SOON), anything else all. who counts for both. noStock: as if bags and banks were empty.
+function craftContext(key, who, learned = {}, noStock = false) {
+  const book = state.book, prices = priceBook(key), info = book.info;
+  const stock = noStock ? { counts: {}, holders: {} } : groupStock(key), group = mailGroup(key);
+  const profName = id => book.skills[id] || SKILL_NAMES[id] || "Skill " + id;
+  const chars = group.map(k => {
+    const ch = state.db.chars[k], skills = {}, learned = {};
+    for (const sk of list(ch.skills)) skills[sk.name] = sk.rank;
+    for (const prof of Object.values(ch.recipes || {})) for (const r of list(prof.list)) learned[r.id] = r.learned !== false;
+    return { key: k, name: ch.name || k, skills, learned };
+  });
+  // Who can make a recipe: the character shown first, then the profession's order in Priority, then the best skill.
+  const whoMakes = (r, onlyMe, mode) => {
+    const prof = profName(r.skill), order = twinkOrder(r.skill), place = k => { const i = order.indexOf(k); return i < 0 ? 99 : i; };
+    // learned: true or false as the profession window showed it, undefined when that window was never read.
+    // reach: 3 known, 2 learnable now, 1 within LEARN_SOON points, 0 not yet. A recipe without a learn skill (trainer
+    // recipes: the tables do not have it) counts as learnable.
+    const reach = w => w.learned === true ? 3 : r.learn == null || r.learn <= w.rank ? 2 : r.learn <= w.rank + LEARN_SOON ? 1 : 0;
+    const need = { learned: 3, now: 2, soon: 1 }[mode] || 0;
+    return chars.filter(ch => ch.skills[prof] != null && (!onlyMe || ch.key === key))
+      .map(ch => ({ key: ch.key, name: ch.name, rank: ch.skills[prof], colour: skillColour(r, ch.skills[prof]), learned: ch.learned[r.id], learn: r.learn }))
+      .filter(w => reach(w) >= need)
+      .sort((a, b) => reach(b) - reach(a) || (b.key === key) - (a.key === key) || place(a.key) - place(b.key) || b.rank - a.rank);
+  };
+  const makers = new Map();
+  // final: as the product of a row; otherwise as a step in between.
+  const makersOf = (r, final = false) => {
+    const k = r.id + (final ? "|f" : "|s");
+    if (!makers.has(k)) makers.set(k, whoMakes(r, who === "me", final ? learned.final : learned.steps));
+    return makers.get(k);
+  };
+  const usable = (r, final = false) => who === "all" || makersOf(r, final).length > 0;
+  // Prices of one piece. Items of the characters also carry the price the bag scan got.
+  const carried = {};
+  for (const k of group) for (const [id, it] of Object.entries(state.db.chars[k].items || {})) if (it.auction && !it.bound) carried[id] = it.auction;
+  const bound = id => !!(info[id] && info[id][2]);
+  const auction = id => bound(id) ? 0 : (prices && prices.p[id]) || carried[id] || 0;
+  const vendor = id => (prices && prices.v && prices.v[id]) || 0;
+  const merchantPays = id => (info[id] && info[id][3]) || 0;
+  const buyFrom = id => {            // the cheaper of the auction house and a merchant; null: no price known
+    const a = auction(id), v = vendor(id);
+    return v && (!a || v <= a) ? { price: v, where: "merchant" } : a ? { price: a, where: "auction" } : null;
+  };
+  const saleValue = id => Math.max(Math.floor(auction(id) * (1 - AUCTION_CUT)), merchantPays(id));   // what selling one brings
+  const ownValue = id => {           // what using one of your own costs: what selling it would bring, at most what buying it costs
+    const s = saleValue(id), b = buyFrom(id);
+    return s ? Math.min(s, b ? b.price : Infinity) : 0;
+  };
+  // The cheapest way to one more piece of each item: buy it, use your own, or make it. One recipe step per round,
+  // so after CHAIN_DEPTH + 1 rounds chains of that many steps in between are worked out; loops cannot run away.
+  const cost = {}, via = {};
+  const ids = new Set([...Object.keys(info), ...Object.keys(stock.counts)]);
+  for (const id of ids) {
+    const b = buyFrom(id), own = stock.counts[id] ? ownValue(id) : null;
+    cost[id] = own != null && (!b || own <= b.price) ? own : b ? b.price : null;
+  }
+  const recipes = Object.values(book.recipes).filter(r => usable(r));
+  for (let round = 0; round <= CHAIN_DEPTH; round++) {
+    let changed = false;
+    for (const r of recipes) {
+      let sum = 0;
+      for (const [m, k] of r.reagents) { const c = cost[m]; if (c == null) { sum = null; break; } sum += c * k; }
+      if (sum == null) continue;
+      const per = sum / (r.n || 1);
+      if (cost[r.makes] == null || per < cost[r.makes] - 0.001) { cost[r.makes] = per; via[r.makes] = r; changed = true; }
+    }
+    if (!changed) break;
+  }
+  return { key, who, noStock, book, info, stock, group, chars, profName, whoMakes, makersOf, usable, bound, auction, vendor, merchantPays, buyFrom, saleValue, ownValue, cost, via };
+}
+// One go of a recipe, planned against the shared stock: own materials first; what is missing is made, where one of
+// the characters can make it for less than buying it, otherwise bought. Each piece of stock is used once, from the
+// character that needs it first, then from the others (they mail it). Every material and step knows who uses it
+// (consumer): the character that makes the recipe it goes into. goes: how many goes at once; the materials, buys,
+// profit and markup are for all of them, the prices (unit, price, net, buyAll, buyAllProfit) for one.
+function craftPlan(r, ctx, goes = 1) {
+  const used = {}, steps = [], buys = [], moves = [];
+  let total = 0, fromStock = 0, ownCost = 0, unknown = 0;
+  const maker = (ctx.makersOf(r, true)[0] || null), top = maker ? maker.key : null;
+  // Takes pieces from the holders, the consumer first; bags before bank.
+  const takeFrom = (id, qty, consumer, owner) => {
+    const holders = (ctx.stock.holders[id] || []).slice().sort((a, b) => (b.key === consumer) - (a.key === consumer));
+    for (const h of holders) {
+      if (!qty) break;
+      const u = used[id + "|" + h.key] || 0, left = h.bags + h.bank - u;
+      if (left <= 0) continue;
+      const t = Math.min(left, qty), bank = Math.max(0, u + t - h.bags) - Math.max(0, u - h.bags);
+      used[id + "|" + h.key] = u + t;
+      moves.push({ id, qty: t, from: h.key, to: consumer, bank, owner });
+      qty -= t;
+    }
+  };
+  function supply(id, qty, depth, path, consumer, out, owner) {
+    const have = Math.max(0, (ctx.stock.counts[id] || 0) - (used[id] || 0)), take = Math.min(have, qty);
+    const node = { id, qty, take, made: 0, bought: 0, depth, consumer };
+    if (take) {
+      used[id] = (used[id] || 0) + take;
+      takeFrom(id, take, consumer, owner);
+      fromStock += take; ownCost += take * ctx.ownValue(id); total += take * ctx.ownValue(id);
+    }
+    const rest = qty - take;
+    if (rest > 0) {
+      const how = ctx.via[id], b = ctx.buyFrom(id);
+      if (how && depth <= CHAIN_DEPTH && !path.has(id) && (!b || ctx.cost[id] < b.price)) {
+        const goes = Math.ceil(rest / (how.n || 1)), who = ctx.makersOf(how)[0] || null;
+        const step = { r: how, goes, id, makes: goes * (how.n || 1), who, to: consumer, mats: [], depth, owner };
+        path.add(id);
+        for (const [m, k] of how.reagents) supply(m, k * goes, depth + 1, path, who ? who.key : null, step.mats, step);
+        path.delete(id);
+        steps.push(step);           // after its own steps: the list is in the order things are made
+        node.made = rest;
+        node.step = step;
+      } else {
+        node.bought = rest;
+        buys.push({ id, qty: rest, price: b ? b.price : null, where: b ? b.where : "", by: consumer, owner });
+        if (b) total += rest * b.price; else unknown++;
+      }
+    }
+    out.push(node);
+  }
+  const mats = [];
+  for (const [m, k] of r.reagents) supply(m, k * goes, 1, new Set([String(r.makes)]), top, mats, null);
+  // Buying every material instead, nothing from stock and nothing made in between.
+  let buyAll = 0, buyAllUnknown = 0;
+  for (const [m, k] of r.reagents) { const b = ctx.buyFrom(m); if (b) buyAll += b.price * k; else buyAllUnknown++; }
+  const n = r.n || 1, info = ctx.info[r.makes] || [], unit = ctx.auction(r.makes), pays = ctx.merchantPays(r.makes);
+  const netUnit = Math.max(Math.floor(unit * (1 - AUCTION_CUT)), pays);
+  const buyCost = buys.reduce((s, b) => s + (b.price || 0) * b.qty, 0);
+  return { r, n, maker, unit, price: unit * n, sell: pays * n, net: netUnit * n, toMerchant: !!netUnit && pays >= unit * (1 - AUCTION_CUT),
+    bound: !!info[2], quality: info[1], mats, steps, buys, moves, buyCost, unknown, total, ownCost, fromStock,
+    buyAll: buyAllUnknown ? null : buyAll, buyAllProfit: netUnit && !buyAllUnknown ? Math.round(netUnit * n - buyAll) : null,
+    goes, profit: netUnit && !unknown ? Math.round(netUnit * n * goes - buyCost) : null,
+    gain: netUnit && !unknown ? Math.round(netUnit * n * goes - total) : null, ready: !buys.length };
+}
+// How often the plan can be repeated, buying the rest each go: per item the plan uses (at any depth), the stock over
+// what one go needs, counting only items with enough for a whole go and no merchant sells (Auctionator's merchant
+// prices): running out of those only means buying more at a merchant. Min (first): the smallest of those, when the
+// first of your own materials runs out; Max (last): the largest, when the last one does.
+// null when the stock is ignored or no such item covers a whole go; otherwise { first, last, merchant: [items left
+// out] }, first and last each { id, goes, have, per }.
+function stockGoes(m, ctx) {
+  if (ctx.noStock) return null;
+  const need = {};
+  const walk = nodes => { for (const n of nodes) { need[n.id] = (need[n.id] || 0) + n.qty; if (n.step) walk(n.step.mats); } };
+  walk(m.mats);
+  // For the tooltip: the materials and their stock, without merchant goods and without what is made in between and
+  // not at hand.
+  const made = new Set(m.steps.map(st => String(st.id)));
+  m.stockList = Object.keys(need).filter(id => !ctx.vendor(id) && (ctx.stock.counts[id] || !made.has(String(id))))
+    .map(id => ({ id, have: ctx.stock.counts[id] || 0 }));
+  let first = null, last = null;
+  const merchant = [];
+  for (const [id, per] of Object.entries(need)) {
+    const have = ctx.stock.counts[id] || 0, goes = Math.floor(have / per), x = { id, goes, have, per };
+    if (goes < 1) continue;
+    if (ctx.vendor(id)) { merchant.push(x); continue; }
+    if (!first || goes < first.goes) first = x;
+    if (!last || goes > last.goes) last = x;
+  }
+  return first && { first, last, merchant };
+}
+// Min # over Max # of a row, one line each like the totals beside them; one line when equal. A recipe that makes
+// more than one piece a go has that number in front, spanning both lines ("2 × 3 / 4").
+function goesHtml(m) {
+  if (m.stock === undefined) return `<span class="sub" title="Your materials are ignored">–</span>`;
+  if (!m.stock) return `<span class="sub" title="${esc(canTip(m))}">&lt;1</span>`;
+  const { first, last } = m.stock, x = m.n > 1 ? "" : "×";
+  const lines = `<span title="${esc(canTip(m))}">${x}${first.goes}</span>` + (last.goes !== first.goes ? `<div title="${esc(canTip(m))}">${x}${last.goes}</div>` : "");
+  return m.n > 1 ? `<div class="goes"><span class="sub" title="One go makes ${m.n}">${m.n} ×</span><div>${lines}</div></div>` : lines;
+}
+// Short tooltips of the Craft list: how the sale price comes about, and what the plan makes in between.
+function sellTip(m) {
+  if (m.bound) return "Soulbound, merchant price";
+  if (m.toMerchant) return "Merchant pays more than the auction house";
+  return money(m.price) + " at auction, minus 5%";
+}
+function stepsTip(m) {
+  return m.steps.map(st => st.makes + " × " + itemName(st.id) + (st.who ? " (" + st.who.name + ")" : "")).join("\n");
+}
+function canTip(m) {
+  return (m.stockList || []).map(x => itemName(x.id) + " (" + x.have + ")").join("\n");
+}
+function signedMoney(copper) { return copper < 0 ? "−" + money(-copper) : money(copper) || "0c"; }
+function craftTip(m) {
+  const name = k => k ? (state.db.chars[k] || {}).name || k : "nobody";
+  const lines = [];
+  if (m.bound) lines.push("Binds when picked up: cannot be auctioned." + (m.sell ? " A merchant pays " + money(m.sell) + "." : ""));
+  else if (m.price) lines.push((m.n > 1 ? m.n + " × " + money(m.unit) + " = " : "") + money(m.price) + " at the auction house, " + money(Math.floor(m.price * (1 - AUCTION_CUT))) + " after the 5% cut."
+    + (m.toMerchant ? " A merchant pays more: " + money(m.sell) + "." : ""));
+  else lines.push("Auctionator has no price for it." + (m.sell ? " A merchant pays " + money(m.sell) + "." : ""));
+  lines.push("Buying every material: " + (m.buyAll == null ? "a material has no price" : money(m.buyAll) + (m.buyAllProfit != null ? ", profit " + signedMoney(m.buyAllProfit) : "")) + ".");
+  lines.push("With your materials: " + (m.unknown ? "a material to buy has no price" : (money(m.buyCost) || "nothing") + " to buy") +
+    (m.profit != null ? ", profit " + signedMoney(m.profit) : "") + ".");
+  if (m.ownCost) lines.push("Your own materials would sell for " + money(m.ownCost) + (m.gain != null ? ": making it brings " + signedMoney(m.gain) + " more than selling them" : "") + ".");
+  for (const s of m.steps) lines.push("Made in between: " + s.makes + " × " + itemName(s.id) + " by " + name(s.who && s.who.key) + ".");
+  if (m.steps.length || m.moves.some(x => x.from !== x.to)) lines.push("Click plan for who sends, buys and makes what.");
+  return lines.join("\n");
+}
+// The price cell of the recipe dialog: what one go of the recipe makes, and the profit as the Craft view works it out.
+function priceCellHtml(r, ctx) {
+  const full = ctx && r.makes && ctx.book.recipes[r.id];
+  if (!full) return "";
+  const m = craftPlan(full, ctx);
+  if (m.bound) return `<span class="sub" title="${esc(craftTip(m))}">soulbound</span>`;
+  if (!m.price) return `<span class="sub" title="${esc(craftTip(m))}">no price</span>`;
+  return `<span title="${esc(craftTip(m))}">${esc(money(m.price))}</span>` + (m.profit != null ? `<div class="sub ${m.profit < 0 ? "loss" : ""}">${m.profit < 0 ? "loss" : "profit"} ${esc(money(Math.abs(m.profit)))}</div>` : "");
+}
+
+const CRAFT_KEY = "bagboard-craft";
+const craft = Object.assign({ prof: "", who: "any", noStock: false, ready: false, learned: "any", learnedSteps: "any", bound: false, sort: "price", dir: -1 },
+  (() => { try { const c = JSON.parse(localStorage.getItem(CRAFT_KEY)) || {};
+    for (const f of ["learned", "learnedSteps"]) if (typeof c[f] === "boolean") c[f] = c[f] ? "learned" : "any";      // were checkboxes
+    if (c.learned === "learned" && c.learnedSteps == null) c.learnedSteps = "learned";
+    return c; } catch (e) { return {}; } })());
+function saveCraft() { try { localStorage.setItem(CRAFT_KEY, JSON.stringify(craft)); } catch (e) {} }
+// Every recipe that makes an item and uses up at least one piece of the shared stock, directly or through recipes
+// in between: found by following the recipe graph forward from what the characters have.
+function craftRows(ctx) {
+  if (ctx.noStock) {        // nothing at hand: every recipe the chosen makers can make
+    return Object.values(ctx.book.recipes).filter(r => ctx.usable(r, true)).map(r => {
+      const who = ctx.whoMakes(r, false, false);
+      return { r, m: craftPlan(r, ctx), prof: ctx.profName(r.skill), who, mine: who.find(w => w.key === ctx.key) || null };
+    });
+  }
+  const seen = new Set(), reached = new Set(Object.keys(ctx.stock.counts));
+  const queue = [...reached].map(id => [id, 0]), rows = [];
+  while (queue.length) {
+    const [id, depth] = queue.shift();
+    for (const r of ctx.book.users[id] || []) {
+      if (seen.has(r.id)) continue;
+      const asProduct = ctx.usable(r, true), asStep = ctx.usable(r);
+      if (!asProduct && !asStep) continue;
+      seen.add(r.id);
+      const m = asProduct ? craftPlan(r, ctx) : null;
+      if (m && m.fromStock) {
+        m.stock = stockGoes(m, ctx);
+        if (m.stock) {         // totals for making it Min # and Max # times
+          const lo = m.stock.first.goes, hi = m.stock.last.goes;
+          m.atMin = lo === 1 ? m : craftPlan(r, ctx, lo);
+          m.atMax = hi === lo ? m.atMin : craftPlan(r, ctx, hi);
+        }
+        const who = ctx.whoMakes(r, false, false);
+        rows.push({ r, m, prof: ctx.profName(r.skill), who, mine: who.find(w => w.key === ctx.key) || null });
+      }
+      if (asStep && depth < CHAIN_DEPTH && !reached.has(String(r.makes))) { reached.add(String(r.makes)); queue.push([String(r.makes), depth + 1]); }
+    }
+  }
+  return rows;
+}
+function craftVisible(rows) {
+  return rows.filter(x => (!craft.prof || String(x.r.skill) === craft.prof) && (!craft.ready || craft.noStock || x.m.ready) && (craft.bound || !x.m.bound));
+}
+function craftSort(rows) {
+  const best = x => Math.max(-1, ...x.who.map(w => SKILL_COLOURS.indexOf(w.colour)));
+  const value = { name: x => itemName(x.r.makes).toLowerCase(), goes: x => x.m.stock ? x.m.stock.first.goes + x.m.stock.last.goes / 1e6 : x.m.stock === null ? 0 : null, price: x => x.m.net || null, buyall: x => x.m.buyAll, buyprofit: x => x.m.buyAllProfit,
+    cost: x => { const t = x.m.atMax || x.m; return t.unknown ? null : t.buyCost; }, profit: x => (x.m.atMax || x.m).profit, gain: x => (x.m.atMax || x.m).gain,
+    skill: x => (x.mine ? SKILL_COLOURS.indexOf(x.mine.colour) + 10 : best(x)) }[craft.sort] || (x => x.m.net || null);     // a sort key of an older version: by price
+  return rows.slice().sort((a, b) => {
+    const va = value(a), vb = value(b);
+    if (va == null || vb == null) return (va == null) - (vb == null) || (b.m.net || 0) - (a.m.net || 0);      // no number: last
+    return (va < vb ? -1 : va > vb ? 1 : 0) * craft.dir || (b.m.net || 0) - (a.m.net || 0);
+  });
+}
+function renderCraft() {
+  if (!state.db || !state.db.chars[state.charKey]) return;
+  const key = state.charKey, c = state.db.chars[key], prices = priceBook(key);
+  $("craft-who").value = craft.who;
+  $("craft-who").options[1].textContent = "Made by " + (c.name || key);
+  $("craft-ready").checked = craft.ready;
+  $("craft-nostock").checked = craft.noStock;
+  $("craft-ready").disabled = craft.noStock;
+  $("craft-ready").parentElement.classList.toggle("off", craft.noStock);
+  $("craft-learned").value = craft.learned;
+  $("craft-learned-steps").value = craft.learnedSteps;
+  for (const id of ["craft-learned", "craft-learned-steps"]) $(id).disabled = craft.who === "all";     // every recipe: learned or not does not matter
+  $("craft-bound").checked = craft.bound;
+  $("craft-prodhead").textContent = craft.noStock ? "Your materials ignored: made in between where cheaper" : "Using stock";
+  const group = mailGroup(key), groupNames = group.map(k => state.db.chars[k].name || k);
+  $("craft-title").textContent = group.length > 1 ? "What your " + (c.faction ? c.faction + " " : "") + "characters' materials make" : "What " + (c.name || key) + "'s materials make";
+  if (!state.book || !Object.keys(state.book.recipes).length) {
+    $("craft-sub").textContent = "The recipe list is not loaded yet.";
+    $("craft-rows").innerHTML = "";
+    $("craft-none").hidden = true;
+    return;
+  }
+  const ctx = craftContext(key, craft.who, { final: craft.learned, steps: craft.learnedSteps }, craft.noStock);
+  const all = craftRows(ctx), rows = craftSort(craftVisible(all));
+  const planned = craftView && all.find(x => String(x.r.id) === String(craftView));
+  if (craftView && !planned && state.book) craftView = null;      // gone with new data (not merely before the recipe list is loaded)
+  if (sheet === $("craft")) craftToUrl();
+  for (const [id, on] of [["craft-plan", !!planned], ["craft-back", !!planned]]) $(id).hidden = !on;
+  $("craft").querySelector(".tools").classList.toggle("hidden", !!planned);
+  $("craft").querySelector(".scroll:not(#craft-plan)").classList.toggle("hidden", !!planned);
+  if (planned) {
+    $("craft-title").textContent = "Plan: " + itemName(planned.r.makes) + (planned.m.n > 1 ? " ×" + planned.m.n : "");
+    $("craft-sub").textContent = "One go of the recipe, " + (craft.noStock ? "every material bought, your own ignored." : "with the materials of " + (groupNames.length > 1 ? groupNames.join(", ") : groupNames[0]) + "." +
+      (planned.m.stock ? " Min " + planned.m.stock.first.goes + (planned.m.stock.last.goes > planned.m.stock.first.goes ? ", max " + planned.m.stock.last.goes : "") +
+        " goes before " + (planned.m.stock.last.goes > planned.m.stock.first.goes ? "your " + itemName(planned.m.stock.first.id) + ", and then the last of your materials (" + itemName(planned.m.stock.last.id) + "), run out." : "your materials run out.") : ""));
+    $("craft-none").hidden = true;
+    $("craft-plan").innerHTML = planHtml(planned, ctx);
+    try { if (window.$WowheadPower && window.$WowheadPower.refreshLinks) window.$WowheadPower.refreshLinks(); } catch (e) {}
+    return;
+  }
+  const names = state.book.skills;
+  const profs = [...new Set(all.map(x => String(x.r.skill)))].sort((a, b) => (names[a] || "").localeCompare(names[b] || ""));
+  if (craft.prof && !profs.includes(craft.prof)) craft.prof = "";
+  $("craft-prof").innerHTML = `<option value="">All professions</option>` + profs.map(p =>
+    `<option value="${esc(p)}" ${p === craft.prof ? "selected" : ""}>${esc(names[p] || SKILL_NAMES[p] || "Skill " + p)}</option>`).join("");
+  const chained = all.filter(x => x.m.steps.length).length;
+  $("craft-sub").textContent = (prices ? "Prices from Auctionator, as of " + ago(prices.at) + ". " : c.auctionator === false ? "Auctionator is not installed, so there are no auction prices. "
+      : "No auction prices yet: in game, /bb sync (with Auctionator's prices from a scan of the auction house). ") +
+    (craft.noStock ? rows.length + " of " + all.length + " recipes, your materials ignored: every material bought" + (chained ? ", or made in between for " + chained + " of them." : ".")
+      : rows.length + " of " + all.length + " recipes use something in the bags or bank of " + (groupNames.length > 1 ? groupNames.slice(0, -1).join(", ") + " and " + groupNames[groupNames.length - 1] + " (counted together: they can mail it to each other)" : groupNames[0]) +
+      (chained ? ", " + chained + " of them through recipes in between." : "."));
+  const tip = `target="_blank" rel="noopener" data-wh-rename-link="false"`, noTip = tip + ` data-disable-wowhead-tooltip="true"`;
+  $("craft-rows").innerHTML = rows.map(({ r, m, prof, who }) => {
+    const name = itemName(r.makes);
+    const product = `<a class="name ${m.quality != null ? "q" + m.quality : ""}" href="${WOWHEAD}item=${r.makes}" ${tip}>${esc(name)}</a>
+      <div class="sub">${esc(prof)} · <a class="recipelink" href="${WOWHEAD}spell=${r.id}" ${noTip}>${esc(r.name === name ? "recipe" : r.name)}</a> · <button type="button" class="linkish" data-plan="${r.id}" ${m.steps.length ? `title="${esc(stepsTip(m))}"` : ""}>plan${m.steps.length ? " (" + (m.steps.length + 1) + " steps)" : ""}</button></div>`;
+    const each = m.n > 1 ? "@ " + money(Math.floor(m.net / m.n)) : "";
+    const price = !m.net ? `<span class="sub" title="No auction or merchant price">no price</span>`
+      : `<span title="${esc(sellTip(m))}">${esc(money(m.net))}</span>` +
+        ((m.bound || m.toMerchant || each) ? `<div class="sub">${esc([m.bound ? "soulbound" : "", m.bound || m.toMerchant ? "merchant" : "", each].filter(Boolean).join(", "))}</div>` : "");
+    const buyAll = m.buyAll == null ? `<span class="sub" title="A material has no price">?</span>` : esc(money(m.buyAll) || "0c");
+    const signed = (v, tip) => v == null ? `<span class="sub" title="A material has no price">?</span>` : `<span class="${v < 0 ? "loss" : "gain"}"${tip ? ` title="${esc(tip)}"` : ""}>${esc(signedMoney(v))}</span>`;
+    const costOf = (x, tip) => `<span title="${esc(x.unknown ? "A material has no price" : tip)}" class="${x.unknown ? "sub" : ""}">${x.unknown ? (x.buyCost ? esc(money(x.buyCost)) + " + ?" : "?") : esc(money(x.buyCost) || "0c")}</span>`;
+    // Using stock: totals for Min # and Max # goes, one line each; one go when no material covers a whole go.
+    const crafts = x => "For " + (x.goes || 1) + ((x.goes || 1) === 1 ? " craft" : " crafts");
+    const lo = m.atMin || m, hi = m.atMax || m, tipLo = crafts(lo), tipHi = crafts(hi);
+    const pair = cell => cell(lo, tipLo) + (hi !== lo ? `<div>${cell(hi, tipHi)}</div>` : "");
+    const cost = pair(costOf), profit = pair((x, t) => signed(x.profit, t)), gain = pair((x, t) => signed(x.gain, t));
+    const buyProfit = signed(m.buyAllProfit);
+    const chips = who.length ? who.map(w => `<span class="use ${w.colour}" title="${esc(prof + " " + w.rank + " · yellow " + r.yellow + ", green " + greenAt(r) + ", grey " + r.grey +
+        (w.learned == null ? "\nOpen the profession window in game to check" : w.learned ? "" : w.learn == null ? "\nTrainer recipe" : "\nLearn at " + w.learn))}">${esc(w.name)}: ${COLOUR_WORDS[w.colour]}${w.learned === false ? ", not learned" : w.learned ? ", learned" : ", unchecked"}${w.learned ? "" : w.learn == null ? ", learn skill unknown" : w.learn > w.rank ? ", learn at " + w.learn : ""}</span>`).join("")
+      : `<span class="sub">nobody has ${esc(prof)}</span>`;
+    return `<tr><td>${product}</td><td class="num">${price}</td><td class="num sep">${buyAll}</td><td class="num">${buyProfit}</td><td class="num sep">${goesHtml(m)}</td><td class="num">${cost}</td><td class="num">${profit}</td><td class="num">${gain}</td><td class="sep"><div class="uses">${chips}</div></td></tr>`;
+  }).join("");
+  $("craft-none").hidden = rows.length > 0;
+  $("craft-none").textContent = !all.length ? "No recipe of these characters makes an item from their materials." : "No recipe fits these filters.";
+  document.querySelectorAll("#craft th[data-csort]").forEach(th =>
+    th.setAttribute("aria-sort", th.dataset.csort === craft.sort ? (craft.dir > 0 ? "ascending" : "descending") : "none"));
+  try { if (window.$WowheadPower && window.$WowheadPower.refreshLinks) window.$WowheadPower.refreshLinks(); } catch (e) {}
+}
+// The plan of one row: who sends what to whom, who buys what, who makes what in which order, and the money.
+let craftView = null;       // the recipe whose plan is shown instead of the list
+// The plan as log-ins: every action belongs to a character and waits for the actions it needs. Mail between
+// characters of one account arrives at once, so an action can follow another character's in the next log-in.
+// Each action is put as late as the actions after it allow, which puts all of a character's work into one log-in
+// whenever the order allows it.
+function craftSessions(m) {
+  const tasks = [], TOP = { top: true };
+  const task = (char, kind, data, preds = []) => { const t = Object.assign({ char, kind, preds, succs: [] }, data); tasks.push(t); return t; };
+  const makes = new Map(), deliver = new Map();
+  const ownerKey = o => o || TOP;
+  // The recipes, deepest first as the plan lists them, then the recipe itself; each one's delivery: the make, or
+  // the mail of what it made to the character that needs it.
+  for (const st of m.steps) {
+    const mk = task(st.who ? st.who.key : null, "make", { step: st });
+    makes.set(st, mk);
+    deliver.set(st, st.who && st.to && st.who.key !== st.to ? task(st.who.key, "send", { id: st.id, qty: st.makes, to: st.to }, [mk]) : mk);
+  }
+  const final = task(m.maker ? m.maker.key : null, "make", { step: null });
+  makes.set(TOP, final);
+  task(final.char, "sell", {}, [final]);
+  const feed = (owner, t) => makes.get(ownerKey(owner)).preds.push(t);
+  for (const st of m.steps) feed(st.owner, deliver.get(st));
+  for (const x of m.moves) {
+    if (x.from !== x.to) feed(x.owner, task(x.from, "send", { id: x.id, qty: x.qty, to: x.to, bank: x.bank }));
+    else if (x.bank) feed(x.owner, task(x.from, "bank", { id: x.id, qty: x.bank }));
+  }
+  for (const b of m.buys) feed(b.owner, task(b.by, "buy", { buy: b }));
+  for (const t of tasks) for (const p of t.preds) p.succs.push(t);
+  // As early as possible: after every action it needs, one log-in later where that was another character's.
+  const early = new Map();
+  const asap = t => {
+    if (!early.has(t)) { early.set(t, 0); early.set(t, Math.max(0, ...t.preds.map(p => asap(p) + (p.char !== t.char ? 1 : 0)))); }
+    return early.get(t);
+  };
+  tasks.forEach(asap);
+  // Then as late as the actions after it allow, every action after all of those that need it.
+  const order = [], seen = new Set();
+  const visit = t => { if (seen.has(t)) return; seen.add(t); t.preds.forEach(visit); order.push(t); };
+  tasks.forEach(visit);
+  const wave = new Map(early);
+  for (const t of order.reverse())
+    if (t.succs.length) wave.set(t, Math.min(...t.succs.map(x => wave.get(x) - (x.char !== t.char ? 1 : 0))));
+  // Log-ins: one per character and wave, in the order of the waves.
+  const sessions = new Map();
+  for (const t of tasks) {
+    const key = wave.get(t) + "|" + t.char;
+    if (!sessions.has(key)) sessions.set(key, { wave: wave.get(t), char: t.char, tasks: [], incoming: [] });
+    sessions.get(key).tasks.push(t);
+  }
+  const list = [...sessions.values()].sort((a, b) => a.wave - b.wave);
+  for (const sn of list) for (const t of sn.tasks) for (const p of t.preds)
+    if (p.kind === "send" && p.char !== t.char) sn.incoming.push(p);
+  return list;
+}
+function planHtml({ r, m, prof }, ctx) {
+  const tip = `target="_blank" rel="noopener" data-wh-rename-link="false"`;
+  const name = k => k ? esc((state.db.chars[k] || {}).name || k) : "<i>nobody</i>";
+  const item = (id, qty) => `${qty > 1 ? qty + " × " : ""}<a href="${WOWHEAD}item=${id}" ${tip}>${esc(itemName(id))}</a>`;
+  const items = list => list.map(x => item(x.id, x.qty)).join(", ");
+  const from = nodes => " from " + nodes.map(n => {
+    const parts = [n.take ? "stock" : "", n.made ? "made" : "", n.bought ? "bought" : ""].filter(Boolean);
+    return item(n.id, n.qty) + `<span class="sub">${parts.join(" + ")}</span>`;
+  }).join(", ");
+  const sale = m.bound ? "cannot be auctioned" + (m.sell ? ", a merchant pays " + money(m.sell) : "")
+    : m.toMerchant ? "to a merchant for " + money(m.sell) : m.price ? "at the auction house for " + money(m.price) + ", " + money(m.net) + " after the 5% cut" : "no price known";
+  const sessions = craftSessions(m);
+  const sections = [`<p>${sessions.length} log-in${sessions.length === 1 ? "" : "s"}, in this order. Mail between your characters arrives at once.</p>`];
+  sessions.forEach((sn, i) => {
+    const lines = [];
+    const of = kind => sn.tasks.filter(t => t.kind === kind);
+    // The bank first: what is used here, and what is mailed on from the bank.
+    const bank = [...of("bank").map(t => ({ id: t.id, qty: t.qty })), ...of("send").filter(t => t.bank).map(t => ({ id: t.id, qty: t.bank }))];
+    if (bank.length) lines.push(`Take out of the bank: ${items(bank)}`);
+    // Mail from other characters, per sender.
+    const senders = [...new Set(sn.incoming.map(t => t.char))];
+    for (const k of senders) lines.push(`Collect from the mailbox: ${items(sn.incoming.filter(t => t.char === k))} <span class="sub">from ${name(k)}</span>`);
+    for (const t of of("buy")) { const b = t.buy; lines.push(`Buy ${item(b.id, b.qty)}<span class="sub">${b.price ? esc(money(b.price * b.qty)) + (b.where === "merchant" ? " from a merchant" : " at the auction house") + (b.qty > 1 ? ", " + esc(money(b.price)) + " each" : "") : "no price known"}</span>`); }
+    for (const t of of("make")) {
+      const st = t.step;
+      lines.push(st ? `Make ${item(st.id, st.makes)}${from(st.mats)}<span class="sub">${esc(ctx.profName(st.r.skill))}${st.goes > 1 ? ", " + st.goes + " times" : ""}</span>`
+        : `Make ${item(r.makes, m.n)}${from(m.mats)}<span class="sub">${esc(prof)}</span>`);
+    }
+    // Mail out, one letter per receiver.
+    const out = of("send");
+    for (const k of [...new Set(out.map(t => t.to))]) lines.push(`Mail to ${name(k)}: ${items(out.filter(t => t.to === k))}`);
+    if (of("sell").length) lines.push(`Sell ${item(r.makes, m.n)}<span class="sub">${esc(sale)}</span>`);
+    sections.push(`<h3>${i + 1}. Log in as ${name(sn.char)}</h3><ol>${lines.map(l => `<li>${l}</li>`).join("")}</ol>`);
+  });
+  const row = (label, value, cls = "") => `<tr><td>${label}</td><td class="num ${cls}">${value}</td></tr>`;
+  sections.push(`<h3>Money</h3><table>` +
+    row("Sells for", m.net ? esc(money(m.net)) : "?") +
+    row("<b>Missing materials</b>, to buy", m.unknown ? (m.buyCost ? esc(money(m.buyCost)) + " + ?" : "?") : "<b>" + esc(money(m.buyCost) || "0c") + "</b>") +
+    row("<b>Profit</b>", m.profit == null ? "?" : "<b>" + esc(signedMoney(m.profit)) + "</b>", m.profit == null ? "" : m.profit < 0 ? "loss" : "gain") +
+    (ctx.noStock ? "" : row("Your own materials used, at what selling them would bring", esc(money(m.ownCost) || "0c")) +
+      row("Markup: profit over selling them one by one", m.gain == null ? "?" : esc(signedMoney(m.gain)), m.gain == null ? "" : m.gain < 0 ? "loss" : "gain")) +
+    row("Buying every material instead", m.buyAll == null ? "?" : esc(money(m.buyAll)) + (m.buyAllProfit != null ? ", profit " + esc(signedMoney(m.buyAllProfit)) : "")) +
+    `</table>` +
+    `<p class="hint">Made in between in whole goes of a recipe: what is made beyond what is needed is not counted. Stock as of each character's last sync and bank visit.</p>`);
+  return sections.join("");
+}
+async function openCraft(plan = null) {
+  if (!state.db) return;
+  craftView = plan;
+  renderCraft();
+  if (sheet !== $("craft")) openSheet($("craft"));
+  $("craft").querySelector(".scroll").scrollTop = 0;
+  if (!state.book) { await loadBook(); renderCraft(); }
+}
+
 // Quest colours as in the game: how hard a quest of that level is for a character of this level.
 function questColour(level, mine) {
   if (!level || !mine) return "";
@@ -1496,6 +2101,7 @@ function render() {
     th.setAttribute("aria-sort", th.dataset.sort === state.sort ? (state.dir > 0 ? "ascending" : "descending") : "none");
   });
   placeColTools();
+  if (sheet === $("craft")) renderCraft();      // new game data, prices or another character
   try { if (window.$WowheadPower && window.$WowheadPower.refreshLinks) window.$WowheadPower.refreshLinks(); } catch (e) {}
 }
 
@@ -1552,8 +2158,10 @@ function loadText(text) {
   $("welcome").classList.add("hidden");
   $("app").classList.remove("hidden");
   $("twinks-open").classList.toggle("hidden", !SERVED);      // the helper keeps the twinks
+  $("craft-open").classList.toggle("hidden", !SERVED);       // the recipe list comes from the helper
   render();
   setStatus();
+  viewFromUrl();
 }
 
 // ---------- file access ----------
@@ -1670,6 +2278,32 @@ $("rows").addEventListener("click", e => {
   if (row && row.profs[btn.dataset.prof]) showRecipes(row, row.profs[btn.dataset.prof]);
 });
 $("recipes-close").onclick = () => closeSheet();
+$("craft-open").onclick = () => openCraft();
+$("craft-close").onclick = () => closeSheet();
+$("craft-rows").addEventListener("click", e => {
+  const btn = e.target.closest("button[data-plan]");
+  if (!btn) return;
+  craftView = btn.dataset.plan;
+  renderCraft();
+  craftToUrl();
+  $("craft-plan").scrollTop = 0;
+  $("craft-back").focus();
+});
+$("craft-back").onclick = () => {
+  const back = craftView;
+  craftView = null;
+  renderCraft();
+  craftToUrl();
+  const again = document.querySelector(`#craft-rows button[data-plan="${back}"]`);
+  if (again) { again.scrollIntoView({ block: "center" }); again.focus(); }
+};
+for (const [id, field] of [["craft-prof", "prof"], ["craft-who", "who"], ["craft-learned", "learned"], ["craft-learned-steps", "learnedSteps"]]) $(id).onchange = e => { craft[field] = e.target.value; saveCraft(); renderCraft(); };
+for (const [id, field] of [["craft-nostock", "noStock"], ["craft-ready", "ready"], ["craft-bound", "bound"]]) $(id).onchange = e => { craft[field] = e.target.checked; saveCraft(); renderCraft(); };
+document.querySelectorAll("#craft th[data-csort]").forEach(th => {
+  const go = () => { if (craft.sort === th.dataset.csort) craft.dir = -craft.dir; else { craft.sort = th.dataset.csort; craft.dir = th.dataset.csort === "name" ? 1 : -1; } saveCraft(); renderCraft(); };
+  th.onclick = go;
+  th.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } };
+});
 $("recipes-indirect").onchange = e => { dialogIndirect = e.target.checked; if (recipeNow) showRecipes(recipeNow.row, recipeNow.p, true); };
 $("recipes-back").onclick = () => { const last = recipeTrail.pop(); if (last) showRecipes(last.row, last.p, true); };
 // A step on in the recipe dialog: the same dialog for the made item and one profession that uses it.
@@ -1678,9 +2312,7 @@ $("recipes-rows").addEventListener("click", async e => {
   if (!btn) return;
   const id = btn.dataset.step, c = state.db.chars[state.charKey], known = state.made && state.made[id];
   try {     // the made item's own recipes, and what those make
-    const res = await (await fetch("/uses?ids=" + id)).json();
-    Object.assign(state.recipeList, res.items);
-    state.made = Object.assign(state.made || {}, res.made);
+    adoptUses(await (await fetch("/uses?ids=" + id)).json());
   } catch (err) {}
   const p = profsFor(id, profSkills(), dialogIndirect)[btn.dataset.prof];
   if (!p) return;

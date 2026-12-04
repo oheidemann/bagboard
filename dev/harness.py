@@ -201,12 +201,31 @@ if os.path.exists(notes_path):
     lua.execute(open(notes_path, encoding="utf-8").read())
 else:
     lua.execute('BagBoardNotes = { [4306] = { d = "keep", r = "example remark" }, [4865] = { d = "vendor" }, [929] = { r = "remark only" } }')
+# Auctionator's public functions: a price for even item IDs, none for odd ones. The price list comes from Notes.lua.
+lua.execute('''
+Auctionator = { API = { v1 = {
+  GetAuctionPriceByItemID = function(caller, id) if id % 2 == 0 then return id * 10 end end,
+  GetAuctionAgeByItemID = function(caller, id) if id % 2 == 0 then return 3 end end,
+  GetAuctionPriceByItemLink = function(caller, link) return nil end,
+  GetAuctionAgeByItemLink = function(caller, link) return nil end,
+  GetVendorPriceByItemID = function(caller, id) if id == 2592 then return 0.8 end end,
+} } }
+BagBoardNotes = type(BagBoardNotes) == "table" and BagBoardNotes or {}
+BagBoardNotes.priceIDs = BagBoardNotes.priceIDs or { 2589, 2592, 4306, 2996 }
+''')
 src = open(addon_path, encoding="utf-8").read()
 lua.execute("local chunk = assert(loadstring(..., 'BagBoard.lua')); chunk('BagBoard', {})", src)
 lua.execute('''
 fire("ADDON_LOADED", "BagBoard")
 fire("PLAYER_LOGIN")
 runTimers(10)
+do
+  local key, P = next(BagBoardDB.prices or {})
+  local ok = type(P) == "table" and next(BagBoardDB.prices, key) == nil and P.p[2592] == 25920 and P.p[4306] == 43060
+    and P.p[2589] == nil and P.age[2592] == 3 and P.n == 3 and P.v[2592] == 0.8 and P.v[4306] == nil and BagBoardDB.chars[BagBoardDB.lastChar].prices == nil
+  print("auction prices of the price list: " .. (ok and "ok" or "FAILED"))
+  if not ok then error("auction prices") end
+end
 fire("BANKFRAME_OPENED"); runTimers(3)
 fire("BANKFRAME_CLOSED")
 fire("TRADE_SKILL_SHOW"); runTimers(3)

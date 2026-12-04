@@ -37,7 +37,7 @@ STARTED = int(time.time())
 GAME_DEFAULT = "/Applications/World of Warcraft/_forever_"
 SOURCE = os.path.join(ROOT, "addon", "BagBoard")                                   # the addon's files in this project
 PAGE = os.path.join(ROOT, "web", "board.html")
-DATA = os.path.join(ROOT, "data")
+DATA = os.environ.get("BAGBOARD_DATA") or os.path.join(ROOT, "data")     # another folder for tests, so that they never touch the notes
 NOTES = os.path.join(DATA, "bagboard-notes.json")
 CONFIG = os.path.join(DATA, "bagboard-config.json")    # locations and priorities chosen on the page
 # Set by apply_config():
@@ -65,7 +65,7 @@ RECIPE_LOCALE = "deDE"              # language of the recipe and profession name
 RECIPE_ENGLISH = "enUS"             # the English names are kept as well ("en", "skillsEn")
 RECIPE_CACHE = os.path.join(DATA, "recipe-cache.json")
 RECIPE_CHECK = 7 * 86400            # ask once a week whether there is a newer game build
-RECIPE_FORMAT = 4                   # raise this when the cache file's layout changes, to build it again
+RECIPE_FORMAT = 6                   # raise this when the cache file's layout changes, to build it again
 RECIPE_RETRY = 3600                 # after a failed download
 USER_AGENT = "BagBoard-helper"
 ALLOWED_HOSTS = {"localhost:%d" % PORT, "127.0.0.1:%d" % PORT}
@@ -375,12 +375,28 @@ def write_lua(notes):
     lines += ["  },", "  applied = {     -- decisions changed in game up to this time are in the notes above"]
     for char, at in sorted(ingame_applied().items()):
         lines.append("    [%s] = %d," % (lua_string(char), at))
-    lines += ["  },", "}"]
+    lines.append("  },")
+    ids = price_ids()
+    if ids:
+        lines.append("  priceIDs = {     -- what recipes make or use: the addon asks Auctionator for their prices")
+        for i in range(0, len(ids), 20):
+            lines.append("    " + ", ".join(str(x) for x in ids[i:i + 20]) + ",")
+        lines.append("  },")
+    lines.append("}")
     temp = NOTES_LUA + ".tmp"
     with open(temp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(temp, NOTES_LUA)
     return True
+
+
+def price_ids():
+    """Every item a recipe uses or makes and that can be traded, from the recipe list; empty without it."""
+    cache = RECIPES.cache if RECIPES else {}
+    info = cache.get("info") or {}
+    ids = {int(i) for i in (cache.get("items") or {})}
+    ids |= {r["makes"] for recipes in (cache.get("items") or {}).values() for r in recipes if r.get("makes")}
+    return sorted(i for i in ids if not (info.get(str(i)) or [0, 0, 0])[2])
 
 
 LUA_TOKEN = re.compile(r'''\s+|--[^\n]*|"((?:[^"\\]|\\.)*)"|(-?(?:0x[0-9a-fA-F]+|\d+\.?\d*(?:[eE][-+]?\d+)?|\.\d+))|([A-Za-z_]\w*)|([{}\[\]=,;])''', re.S)
@@ -879,9 +895,10 @@ def wago_table(name, version, locale=None):
 
 
 def build_recipes(version):
-    """Downloads seven client tables once and turns them into: item id -> the recipes that use it.
-    Each recipe also names the item it makes, so that the page can follow an item one step further.
-    Also: the items that need a skill only some classes can learn (needs)."""
+    """Downloads nine client tables once and turns them into: item id -> the recipes that use it.
+    Each recipe also names the item it makes, so that the page can follow an item one step further, and the skill
+    at which it can be learned where the tables say so (learn). Also: the items that need a skill only some classes
+    can learn (needs)."""
     # Categories 11 and 9 are the professions and secondary skills; class spells with reagents are left out.
     lines = {int(r["ID"]): (r["DisplayName_lang"], int(r["ParentSkillLineID"] or 0))
              for r in wago_table("SkillLine", version, RECIPE_LOCALE)
@@ -895,11 +912,12 @@ def build_recipes(version):
     names = {int(r["ID"]): r["Name_lang"] for r in wago_table("SpellName", version, RECIPE_LOCALE) if int(r["ID"]) in wanted}
     english = {int(r["ID"]): r["Name_lang"] for r in wago_table("SpellName", version, RECIPE_ENGLISH) if int(r["ID"]) in wanted}
     lines_en = {int(r["ID"]): r["DisplayName_lang"] for r in wago_table("SkillLine", version, RECIPE_ENGLISH)}
-    makes = {}                              # spell -> the item it creates (spell effect 24)
+    makes, yields = {}, {}                  # spell -> the item it creates (spell effect 24), and how many
     for r in wago_table("SpellEffect", version):
         spell, item = int(r["SpellID"]), int(r["EffectItemType"] or 0)
-        if spell in wanted and r["Effect"] == "24" and item > 0:
-            makes.setdefault(spell, item)
+        if spell in wanted and r["Effect"] == "24" and item > 0 and spell not in makes:
+            makes[spell] = item
+            yields[spell] = max(1, int(float(r.get("EffectBasePointsF") or 0)))      # 0 means one
     items, skills, skills_en, seen = {}, {}, {}, set()
     for r in abilities:
         spell, line = int(r["Spell"]), int(r["SkillLine"])
@@ -914,10 +932,14 @@ def build_recipes(version):
         skills_en[str(line)] = lines_en.get(line) or lines[line][0]
         recipe = {"id": spell, "name": names.get(spell) or english.get(spell) or "Spell %d" % spell,
                   "en": english.get(spell) or "", "skill": line,
-                  "yellow": int(r["TrivialSkillLineRankLow"]),      # the tables do not say at which skill it is learned
+                  "yellow": int(r["TrivialSkillLineRankLow"]),
                   "grey": int(r["TrivialSkillLineRankHigh"])}
+        if r.get("AcquireMethod") == "1":
+            recipe["learn"] = 1             # comes with the profession
         if spell in makes:
             recipe["makes"] = makes[spell]
+            if yields[spell] > 1:
+                recipe["n"] = yields[spell]
         for item, count in reagents[spell]:
             items.setdefault(str(item), []).append(dict(recipe, qty=count))
     if not items:
@@ -925,7 +947,22 @@ def build_recipes(version):
     # Names of the made items that are materials themselves; only those can lead on to another recipe.
     onward = {item for item in makes.values() if str(item) in items}
     sparse = list(wago_table("ItemSparse", version, RECIPE_LOCALE))
+    # The skill at which a recipe can be learned: MinSkillLineRank is 1 everywhere, but a recipe taught by an item
+    # (Rezept, Muster, Pläne ...) has the item's RequiredSkillRank. Trainer recipes are on the game's servers only.
+    learn = recipe_learn_ranks(version, sparse, lines, seen)
+    for entries in items.values():
+        for recipe in entries:
+            if recipe["id"] in learn and "learn" not in recipe:
+                recipe["learn"] = learn[recipe["id"]]
     made = {str(r["ID"]): r["Display_lang"] for r in sparse if int(r["ID"]) in onward and r["Display_lang"]}
+    # Every recipe's materials, and for every material and product: name, quality, whether it cannot be traded
+    # (binds when picked up, or a quest item) and what a merchant pays. For the prices on the page.
+    used = {spell for spell, _ in seen}
+    recipe_reagents = {str(spell): [[item, count] for item, count in reagents[spell]] for spell in used}
+    priced = {item for spell in used for item, _ in reagents[spell]} | {makes[spell] for spell in used if spell in makes}
+    info = {str(r["ID"]): [r["Display_lang"], int(r.get("OverallQualityID") or 0), 1 if r.get("Bonding") in ("1", "4") else 0,
+                           int(r.get("SellPrice") or 0)]
+            for r in sparse if int(r["ID"]) in priced and r["Display_lang"]}
     # Skills only some classes can learn: their class mask leaves out a class that other skills have.
     masks = {}
     for r in wago_table("SkillRaceClassInfo", version):
@@ -948,7 +985,35 @@ def build_recipes(version):
     now = int(time.time())
     return {"format": RECIPE_FORMAT, "made": made, "version": version, "product": WAGO_PRODUCT, "locale": RECIPE_LOCALE, "source": WAGO,
             "fetched": now, "checked": now, "recipes": len(seen), "skills": skills, "skillsEn": skills_en, "items": items,
-            "needs": needs}
+            "needs": needs, "reagents": recipe_reagents, "info": info}
+
+
+def recipe_learn_ranks(version, sparse, lines, recipes):
+    """spell -> the lowest RequiredSkillRank of the items that teach it, counting only items that need the recipe's
+    own profession. recipes: (spell, profession) pairs. Empty when the tables are missing, so that the rest of the recipe list still works."""
+    fold = lambda line: lines[line][1] if lines.get(line, ("", 0))[1] in lines else line
+    skill_of = {}
+    for r in sparse:
+        line, rank = int(r.get("RequiredSkill") or 0), int(r.get("RequiredSkillRank") or 0)
+        if line and rank > 0:
+            skill_of[r["ID"]] = (fold(line), rank)
+    try:
+        effects = {r["ID"]: int(r["SpellID"] or 0) for r in wago_table("ItemEffect", version)}
+        links = list(wago_table("ItemXItemEffect", version))
+    except (OSError, ValueError, KeyError) as e:
+        print("No learn skills for recipes: %s" % e)
+        return {}
+    taught = {}
+    for r in links:
+        spell, item = effects.get(r["ItemEffectID"]), skill_of.get(r["ItemID"])
+        if item and spell:
+            taught.setdefault(spell, []).append(item)
+    learn = {}
+    for spell, skill in recipes:
+        ranks = [rank for line, rank in taught.get(spell, []) if line == skill]
+        if ranks:
+            learn[spell] = min(ranks)
+    return learn
 
 
 class Recipes:
@@ -981,11 +1046,44 @@ class Recipes:
                     m = str(r.get("makes") or "")
                     if m and m != str(i) and m not in made and m in cache["items"]:
                         made[m] = {"name": cache.get("made", {}).get(m) or r["name"], "recipes": cache["items"][m]}
+            # For prices: every listed recipe's materials, and name, quality, binding and merchant price of those
+            # materials and of what the recipes make.
+            reagents, info, every = {}, {}, cache.get("reagents") or {}
+            for entry in list(items.values()) + list(made.values()):
+                for r in entry["recipes"]:
+                    spell = str(r["id"])
+                    if spell in every and spell not in reagents:
+                        reagents[spell] = every[spell]
+            all_info = cache.get("info") or {}
+            for spell, mats in reagents.items():
+                for item, _ in mats:
+                    if str(item) in all_info:
+                        info[str(item)] = all_info[str(item)]
+            for entry in list(items.values()) + list(made.values()):
+                for r in entry["recipes"]:
+                    m = str(r.get("makes") or "")
+                    if m in all_info:
+                        info[m] = all_info[m]
             bound = {}      # the skills only some classes can learn, for the Priority dialog
             for need in (cache.get("needs") or {}).values():
                 bound[str(need.get("skill"))] = mask_classes(need.get("classes") or 0)
-            return {"classSkills": bound, "items": items, "made": made, "pending": 1 if self.loading and not cache else 0, "error": self.error,
+            return {"classSkills": bound, "items": items, "made": made, "reagents": reagents, "info": info, "pending": 1 if self.loading and not cache else 0, "error": self.error,
                     "skills": cache.get("skills", {}), "skillsEn": cache.get("skillsEn", {}), "version": cache.get("version"), "count": cache.get("recipes", 0)}
+
+    def book(self):
+        """Every recipe that makes an item, with all its materials, and the info of every material and product:
+        the whole graph, for the page's Craft view, which follows chains of recipes as far as they go."""
+        with self.lock:
+            cache = self.cache
+            reagents, recipes = cache.get("reagents") or {}, {}
+            for entries in (cache.get("items") or {}).values():
+                for r in entries:
+                    spell = str(r["id"])
+                    if r.get("makes") and spell not in recipes and spell in reagents:
+                        recipes[spell] = {k: v for k, v in r.items() if k != "qty"}
+                        recipes[spell]["reagents"] = reagents[spell]
+            return {"version": cache.get("version"), "recipes": recipes, "info": cache.get("info") or {},
+                    "skills": cache.get("skills", {}), "pending": 1 if self.loading and not cache else 0}
 
     def save(self):
         os.makedirs(DATA, exist_ok=True)
@@ -1001,8 +1099,12 @@ class Recipes:
             raise ValueError("unexpected build number")
         fresh = build_recipes(version) if version != self.cache.get("version") else dict(self.cache, checked=int(time.time()))
         with self.lock:
+            renewed = fresh.get("version") != self.cache.get("version") or fresh.get("format") != self.cache.get("format")
             self.cache = fresh
             self.save()
+        if renewed:
+            with NOTES_LOCK:
+                write_lua(load_notes())     # the items to price, in Notes.lua
 
     def work(self):
         while True:
@@ -1084,6 +1186,8 @@ class Handler(BaseHTTPRequestHandler):
             raw = next((part[4:] for part in query.split("&") if part.startswith("ids=")), "")
             ids = [int(x) for x in raw.split(",") if x.isdigit()][:2000]
             self.send(200, json.dumps(RECIPES.lookup(ids) if RECIPES else {"items": {}, "pending": 0, "error": None}))
+        elif path == "/craftbook":
+            self.send(200, json.dumps(RECIPES.book() if RECIPES else {"recipes": {}, "info": {}, "skills": {}}, ensure_ascii=False))
         elif path == "/notes":
             try:
                 self.send(200, json.dumps(read_notes(), ensure_ascii=False))
