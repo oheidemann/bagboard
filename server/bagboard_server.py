@@ -23,6 +23,7 @@ import shutil
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import webbrowser
@@ -65,9 +66,15 @@ RECIPE_LOCALE = "deDE"              # language of the recipe and profession name
 RECIPE_ENGLISH = "enUS"             # the English names are kept as well ("en", "skillsEn")
 RECIPE_CACHE = os.path.join(DATA, "recipe-cache.json")
 RECIPE_CHECK = 7 * 86400            # ask once a week whether there is a newer game build
-RECIPE_FORMAT = 6                   # raise this when the cache file's layout changes, to build it again
+RECIPE_FORMAT = 7                   # raise this when the cache file's layout changes, to build it again
 RECIPE_RETRY = 3600                 # after a failed download
 USER_AGENT = "BagBoard-helper"
+# Abgefangene Kisten (waylaid crates): the tier is only in the name; the payout per tier is on the page.
+CRATE_TIERS = (("lehrling", 1), ("gesell", 2), ("experte", 3), ("fachmann", 4),
+               ("apprentice", 1), ("journeyman", 2), ("expert", 3), ("artisan", 4))
+# Packages whose name in the crate's text differs from the item's name (build 1.60.1.71139).
+CRATE_ALIASES = {"bergsilbersalbei": 13465, "handvoll kupferbolzen": 4359}
+PACKAGE_LINE = re.compile(r"- \$M(\d+) ([^\n|]+)")
 ALLOWED_HOSTS = {"localhost:%d" % PORT, "127.0.0.1:%d" % PORT}
 
 
@@ -391,11 +398,14 @@ def write_lua(notes):
 
 
 def price_ids():
-    """Every item a recipe uses or makes and that can be traded, from the recipe list; empty without it."""
+    """Every item a recipe uses or makes, every crate and what fills it, that can be traded, from the recipe list;
+    empty without it."""
     cache = RECIPES.cache if RECIPES else {}
     info = cache.get("info") or {}
     ids = {int(i) for i in (cache.get("items") or {})}
     ids |= {r["makes"] for recipes in (cache.get("items") or {}).values() for r in recipes if r.get("makes")}
+    crates = cache.get("crates") or {}
+    ids |= {int(c) for c in crates} | {o[0] for c in crates.values() for o in c.get("options", []) if o[0]}
     return sorted(i for i in ids if not (info.get(str(i)) or [0, 0, 0])[2])
 
 
@@ -895,10 +905,10 @@ def wago_table(name, version, locale=None):
 
 
 def build_recipes(version):
-    """Downloads nine client tables once and turns them into: item id -> the recipes that use it.
+    """Downloads ten client tables once and turns them into: item id -> the recipes that use it.
     Each recipe also names the item it makes, so that the page can follow an item one step further, and the skill
     at which it can be learned where the tables say so (learn). Also: the items that need a skill only some classes
-    can learn (needs)."""
+    can learn (needs), and the crates that are filled for Merchant's Favor (crates)."""
     # Categories 11 and 9 are the professions and secondary skills; class spells with reagents are left out.
     lines = {int(r["ID"]): (r["DisplayName_lang"], int(r["ParentSkillLineID"] or 0))
              for r in wago_table("SkillLine", version, RECIPE_LOCALE)
@@ -913,7 +923,8 @@ def build_recipes(version):
     english = {int(r["ID"]): r["Name_lang"] for r in wago_table("SpellName", version, RECIPE_ENGLISH) if int(r["ID"]) in wanted}
     lines_en = {int(r["ID"]): r["DisplayName_lang"] for r in wago_table("SkillLine", version, RECIPE_ENGLISH)}
     makes, yields = {}, {}                  # spell -> the item it creates (spell effect 24), and how many
-    for r in wago_table("SpellEffect", version):
+    spell_effects = list(wago_table("SpellEffect", version))
+    for r in spell_effects:
         spell, item = int(r["SpellID"]), int(r["EffectItemType"] or 0)
         if spell in wanted and r["Effect"] == "24" and item > 0 and spell not in makes:
             makes[spell] = item
@@ -949,7 +960,13 @@ def build_recipes(version):
     sparse = list(wago_table("ItemSparse", version, RECIPE_LOCALE))
     # The skill at which a recipe can be learned: MinSkillLineRank is 1 everywhere, but a recipe taught by an item
     # (Rezept, Muster, Pläne ...) has the item's RequiredSkillRank. Trainer recipes are on the game's servers only.
-    learn = recipe_learn_ranks(version, sparse, lines, seen)
+    try:
+        item_effects = list(wago_table("ItemEffect", version))
+        item_links = list(wago_table("ItemXItemEffect", version))
+    except (OSError, ValueError) as e:
+        print("No learn skills for recipes and no crates: %s" % e)
+        item_effects = item_links = None
+    learn = recipe_learn_ranks(sparse, lines, seen, item_effects, item_links)
     for entries in items.values():
         for recipe in entries:
             if recipe["id"] in learn and "learn" not in recipe:
@@ -960,6 +977,12 @@ def build_recipes(version):
     used = {spell for spell, _ in seen}
     recipe_reagents = {str(spell): [[item, count] for item, count in reagents[spell]] for spell in used}
     priced = {item for spell in used for item, _ in reagents[spell]} | {makes[spell] for spell in used if spell in makes}
+    try:
+        crates = build_crates(version, sparse, spell_effects, item_effects, item_links, items) if item_effects else {}
+    except (OSError, ValueError, KeyError) as e:
+        print("No crates: %s" % e)
+        crates = {}
+    priced |= {int(c) for c in crates} | {o[0] for c in crates.values() for o in c["options"] if o[0]}
     info = {str(r["ID"]): [r["Display_lang"], int(r.get("OverallQualityID") or 0), 1 if r.get("Bonding") in ("1", "4") else 0,
                            int(r.get("SellPrice") or 0)]
             for r in sparse if int(r["ID"]) in priced and r["Display_lang"]}
@@ -985,26 +1008,24 @@ def build_recipes(version):
     now = int(time.time())
     return {"format": RECIPE_FORMAT, "made": made, "version": version, "product": WAGO_PRODUCT, "locale": RECIPE_LOCALE, "source": WAGO,
             "fetched": now, "checked": now, "recipes": len(seen), "skills": skills, "skillsEn": skills_en, "items": items,
-            "needs": needs, "reagents": recipe_reagents, "info": info}
+            "needs": needs, "reagents": recipe_reagents, "info": info, "crates": crates}
 
 
-def recipe_learn_ranks(version, sparse, lines, recipes):
+def recipe_learn_ranks(sparse, lines, recipes, item_effects, item_links):
     """spell -> the lowest RequiredSkillRank of the items that teach it, counting only items that need the recipe's
-    own profession. recipes: (spell, profession) pairs. Empty when the tables are missing, so that the rest of the recipe list still works."""
+    own profession. recipes: (spell, profession) pairs. Empty when the item tables are missing (None), so that the
+    rest of the recipe list still works."""
+    if item_effects is None or item_links is None:
+        return {}
     fold = lambda line: lines[line][1] if lines.get(line, ("", 0))[1] in lines else line
     skill_of = {}
     for r in sparse:
         line, rank = int(r.get("RequiredSkill") or 0), int(r.get("RequiredSkillRank") or 0)
         if line and rank > 0:
             skill_of[r["ID"]] = (fold(line), rank)
-    try:
-        effects = {r["ID"]: int(r["SpellID"] or 0) for r in wago_table("ItemEffect", version)}
-        links = list(wago_table("ItemXItemEffect", version))
-    except (OSError, ValueError, KeyError) as e:
-        print("No learn skills for recipes: %s" % e)
-        return {}
+    effects = {r["ID"]: int(r["SpellID"] or 0) for r in item_effects}
     taught = {}
-    for r in links:
+    for r in item_links:
         spell, item = effects.get(r["ItemEffectID"]), skill_of.get(r["ItemID"])
         if item and spell:
             taught.setdefault(spell, []).append(item)
@@ -1014,6 +1035,66 @@ def recipe_learn_ranks(version, sparse, lines, recipes):
         if ranks:
             learn[spell] = min(ranks)
     return learn
+
+
+def name_words(text):
+    """A name as lowercase words without accents and apostrophes, for matching German names in other forms."""
+    return unicodedata.normalize("NFKD", text.lower().replace("'", "")).encode("ascii", "ignore").decode().split()
+
+
+def same_word(a, b):
+    """The same word in another form: "Bälge" and "Balg", "große" and "Großer", "Kupferrohre" and "Kupferrohr"."""
+    n = max(3, min(len(a), len(b)) - 2)
+    return a[:n] == b[:n] and abs(len(a) - len(b)) <= 2
+
+
+def build_crates(version, sparse, spell_effects, item_effects, item_links, materials):
+    """The Abgefangene Kisten (waylaid crates): items whose use fills them with one package of a list, for a delivery
+    that pays Merchant's Favor. The list is only in the use spell's tooltip text ("- $M3 Leinenstoff", $M3 being the amount
+    in the spell's third effect), so the package names are matched to items by their words (materials of recipes first).
+    crate ID -> {name, tier (1 Lehrling to 4 Fachmann, 0 unknown), quality, options: [[item ID or 0, count, name]]}."""
+    effects = {r["ID"]: int(r["SpellID"] or 0) for r in item_effects}
+    use = {}
+    for r in item_links:
+        spell = effects.get(r["ItemEffectID"])
+        if spell:
+            use.setdefault(int(r["ItemID"]), spell)
+    texts = {int(r["ID"]): r["Description_lang"] for r in wago_table("Spell", version, RECIPE_LOCALE) if "$M" in (r.get("Description_lang") or "")}
+    rows = {int(r["ID"]): r for r in sparse}
+    found = {}
+    for item, spell in use.items():
+        lines = PACKAGE_LINE.findall(texts.get(spell, ""))
+        if lines and item in rows:
+            found[item] = (spell, lines)
+    if not found:
+        return {}
+    spells = {spell for spell, _ in found.values()}
+    amount = {}
+    for r in spell_effects:
+        spell = int(r["SpellID"])
+        if spell in spells:
+            amount[(spell, int(r["EffectIndex"] or 0) + 1)] = int(float(r.get("EffectBasePointsF") or 0))
+    by_words = {}
+    for r in sparse:
+        if r["Display_lang"] and r.get("Bonding") not in ("1", "4"):
+            words = name_words(r["Display_lang"])
+            by_words.setdefault(len(words), []).append((words, int(r["ID"])))
+
+    def item_for(name):
+        words = name_words(name)
+        if " ".join(words) in CRATE_ALIASES:
+            return CRATE_ALIASES[" ".join(words)]
+        hits = [i for w, i in by_words.get(len(words), []) if all(same_word(a, b) for a, b in zip(words, w))]
+        hits.sort(key=lambda i: (str(i) not in materials, i))
+        return hits[0] if hits else 0
+
+    crates = {}
+    for item, (spell, lines) in sorted(found.items()):
+        name = rows[item]["Display_lang"]
+        tier = next((t for word, t in CRATE_TIERS if word in name.lower()), 0)
+        options = [[item_for(text.strip()), amount.get((spell, int(n)), 0), text.strip()] for n, text in lines]
+        crates[str(item)] = {"name": name, "tier": tier, "quality": int(rows[item].get("OverallQualityID") or 0), "options": options}
+    return crates
 
 
 class Recipes:
@@ -1083,7 +1164,7 @@ class Recipes:
                         recipes[spell] = {k: v for k, v in r.items() if k != "qty"}
                         recipes[spell]["reagents"] = reagents[spell]
             return {"version": cache.get("version"), "recipes": recipes, "info": cache.get("info") or {},
-                    "skills": cache.get("skills", {}), "pending": 1 if self.loading and not cache else 0}
+                    "skills": cache.get("skills", {}), "crates": cache.get("crates") or {}, "pending": 1 if self.loading and not cache else 0}
 
     def save(self):
         os.makedirs(DATA, exist_ok=True)

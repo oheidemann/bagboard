@@ -121,6 +121,8 @@
   th.questcol, td.questcol { width: 1%; text-align: center; padding-left: 3px; padding-right: 3px; }     /* after th.icon: its padding counts */
   th.prof, td.prof { width: 50px; min-width: 50px; max-width: 50px; text-align: center; padding-left: 2px; padding-right: 2px; }
   th.prof img { width: 20px; height: 20px; border-radius: 4px; vertical-align: -5px; }
+  th.cratecol, td.cratecol { border-left: 1px solid var(--line); }
+  button.profcell.crateuse.best { font-weight: 700; }
   td select { width: 142px; }
   td select[data-role=twink] { display: block; margin-top: 4px; }
   tr.d-twink select { border-color: var(--info); }
@@ -228,6 +230,17 @@
   #craft-plan td { padding: 3px 14px 3px 0; border: 0; }
   .loss { color: var(--bad); }
   .gain { color: var(--good); }
+
+  /* ---------- Crates dialog ---------- */
+  dialog#crates { width: 1200px; }
+  #crates .tools { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 0 0 10px; }
+  #crates .tools label { margin: 0; font-weight: normal; }
+  #crates th[data-xsort] { cursor: pointer; }
+  #crates th[data-xsort]:hover { color: var(--text); }
+  #crates th[aria-sort=ascending], #crates th[aria-sort=descending] { color: var(--gold); box-shadow: inset 0 -2px var(--gold); }
+  #crates td { vertical-align: top; }
+  #crates a.name { color: inherit; }
+  #crates-note a { color: var(--info); }
   #recipes td.price { white-space: nowrap; }
 
   /* ---------- Settings dialog ---------- */
@@ -272,6 +285,7 @@
   <span class="stat" id="status" title="Not connected."><span class="dot"></span></span>
   <button id="connect" class="primary">Connect file</button>
   <button id="craft-open" class="hidden" title="What the character's materials can be made into, with auction prices">Craft</button>
+  <button id="crates-open" class="hidden" title="Which Abgefangene Kiste to fill with what: Merchant's Favor per gold">Crates</button>
   <button id="twinks-open" class="hidden" title="Which profession gets an item first, and which character gets a profession's materials">Priority</button>
   <button id="settings-open" title="Where the game and the addon's data file are">Settings</button>
 </header>
@@ -340,6 +354,30 @@
   <p id="craft-none" class="hint" hidden></p>
   <div id="craft-plan" class="scroll" hidden></div>
   <div class="actions"><button id="craft-back" hidden>Back to the list</button><button id="craft-close" class="primary">Close</button></div>
+</dialog>
+
+<dialog id="crates" class="wide" aria-labelledby="crates-title">
+  <h2 id="crates-title">Crates: Merchant's Favor per gold</h2>
+  <p class="hint" id="crates-sub"></p>
+  <div class="tools">
+    <label class="check" title="Only crates in the bags or banks of any of your characters"><input type="checkbox" id="crates-have"> My crates</label>
+    <label class="check" title="As if bags and banks were empty: every crate and filling bought or made"><input type="checkbox" id="crates-nostock"> Ignore Stock</label>
+    <select id="crates-steps" aria-label="Fillings made" title="Which recipes may make a filling (bars, cloth, parts) or what goes into it. What none may make is bought.">
+      <option value="none">Fillings: bought, never made</option><option value="learned">Fillings: made where a recipe is known</option><option value="now">Fillings: made where known or learnable</option><option value="any">Fillings: made by any recipe of your professions</option></select>
+  </div>
+  <div class="scroll"><table>
+    <thead><tr><th data-xsort="name" tabindex="0">Crate</th>
+      <th class="num" data-xsort="have" tabindex="0" title="In the bags and banks of your characters">Have</th>
+      <th class="num" data-xsort="favor" tabindex="0" title="Merchant's Favor for one delivery">Favor</th>
+      <th class="num" data-xsort="crate" tabindex="0" title="Yours: what selling it would bring. Otherwise what buying it costs.">Crate</th>
+      <th>Cheapest filling</th>
+      <th class="num" data-xsort="fill" tabindex="0" title="Own materials at what selling them would bring, the rest bought or made, whichever is cheaper">Filling</th>
+      <th class="num" data-xsort="net" tabindex="0" title="Crate plus filling, minus the silver the delivery pays">Net cost</th>
+      <th class="num" data-xsort="ratio" tabindex="0" title="Merchant's Favor per gold of net cost, and the net cost of one Merchant's Favor">Favor per gold</th></tr></thead>
+    <tbody id="crates-rows"></tbody>
+  </table></div>
+  <p class="hint" id="crates-note"></p>
+  <div class="actions"><button id="crates-close" class="primary">Close</button></div>
 </dialog>
 
 <dialog id="quests" class="wide" aria-labelledby="quests-title">
@@ -682,7 +720,8 @@ async function fetchUses() {
     }
     state.recipeInfo = res;      // pending, error, skills (profession names), version, count
     render();
-    loadBook().then(book => { if (book && sheet === $("craft")) renderCraft(); });
+    const hadBook = state.book;
+    loadBook().then(book => { if (book && book !== hadBook) render(); });      // also redraws an open Craft or Crates dialog
     if (res.pending) usesTimer = setTimeout(fetchUses, 4000);
   } catch (e) {}
 }
@@ -1059,7 +1098,7 @@ function urlParams(changes) {
 }
 function craftToUrl() {
   const open = sheet === $("craft");
-  urlParams({ view: open ? "craft" : null, plan: open && craftView ? craftView : null });
+  urlParams({ view: open ? "craft" : sheet === $("crates") ? "crates" : null, plan: open && craftView ? craftView : null });
 }
 let urlViewDone = false;     // the dialog named in the address is opened once, with the first data
 function viewFromUrl() {
@@ -1068,6 +1107,7 @@ function viewFromUrl() {
   try {
     const q = new URLSearchParams(location.search);
     if (q.get("view") === "craft" && SERVED) openCraft(q.get("plan"));
+    if (q.get("view") === "crates" && SERVED) openCrates();
   } catch (e) {}
 }
 function ago(ts) {
@@ -1390,7 +1430,7 @@ function loadBook() {
       (makers[r.makes] = makers[r.makes] || []).push(r);
       for (const [id] of r.reagents) (users[id] = users[id] || []).push(r);
     }
-    state.book = { version: b.version, recipes: b.recipes || {}, makers, users, info: b.info || {}, skills: b.skills || {} };
+    state.book = { version: b.version, recipes: b.recipes || {}, makers, users, info: b.info || {}, skills: b.skills || {}, crates: b.crates || {} };
     return state.book;
   }).catch(() => null).finally(() => { bookLoading = null; });
   return bookLoading;
@@ -1875,6 +1915,168 @@ async function openCraft(plan = null) {
   if (!state.book) { await loadBook(); renderCraft(); }
 }
 
+// Crates: the Abgefangene Kisten, filled with one package of a list and delivered for Merchant's Favor. The crates and
+// their packages come from the client tables (crates in /craftbook); what a delivery pays is not in them.
+// Merchant's Favor per delivery by tier, for a white and a green crate. From player guides (Dec 2026); Fachmann is a guess.
+const CRATE_FAVOR = { 1: [5, 10], 2: [10, 20], 3: [15, 30], 4: [20, 40] };
+const CRATE_FAVOR_GUESSED = { 4: true };
+const CRATE_COPPER_PER_FAVOR = 50;      // a delivery also pays 50c per Merchant's Favor
+const CRATE_TIER_NAMES = { 1: "Lehrling", 2: "Geselle", 3: "Experte", 4: "Fachmann" };
+const CRATES_KEY = "bagboard-crates";
+const crates = Object.assign({ have: false, noStock: false, steps: "learned", sort: "ratio", dir: -1 },
+  (() => { try { return JSON.parse(localStorage.getItem(CRATES_KEY)) || {}; } catch (e) { return {}; } })());
+function saveCrates() { try { localStorage.setItem(CRATES_KEY, JSON.stringify(crates)); } catch (e) {} }
+// One crate worked out: what it costs (yours at what selling it would bring), each package's cost (own pieces at what
+// selling them would bring, the rest bought or made, whichever is cheaper), the cheapest, and Merchant's Favor per gold.
+function crateRow(id, c, ctx) {
+  const make = crates.steps !== "none";
+  const rest = item => {             // one more piece, not from stock: bought, or made where that is cheaper
+    if (make && ctx.via[item] && ctx.cost[item] != null) return { unit: ctx.cost[item], how: "made", r: ctx.via[item] };
+    const b = ctx.buyFrom(item);
+    return b ? { unit: b.price, how: b.where } : null;
+  };
+  const priced = (item, n) => {
+    const have = ctx.stock.counts[item] || 0, own = Math.min(have, n), more = n - own, r = more ? rest(item) : null;
+    const ownUnit = own ? Math.min(ctx.ownValue(item), r ? r.unit : Infinity) : 0;
+    return { item, n, have, own, more, cost: more && !r ? null : own * ownUnit + (more ? more * r.unit : 0), how: r && r.how, r: r && r.r };
+  };
+  const options = c.options.map(([item, n, text]) => item ? Object.assign(priced(String(item), n), { text }) : { item: null, n, text, cost: null });
+  const best = options.filter(o => o.cost != null).sort((a, b) => a.cost - b.cost)[0] || null;
+  const holders = ctx.noStock ? [] : crateHolders(id), have = holders.reduce((n, h) => n + h.n, 0);
+  const crate = have ? { cost: ctx.ownValue(id), mine: true } : (b => b ? { cost: b.price, where: b.where } : null)(ctx.buyFrom(id));
+  const favor = CRATE_FAVOR[c.tier] ? CRATE_FAVOR[c.tier][c.quality >= 2 ? 1 : 0] : null;
+  const net = favor && best && crate ? crate.cost + best.cost - favor * CRATE_COPPER_PER_FAVOR : null;
+  const perGold = n => n <= 0 ? Infinity : favor / (n / 10000);
+  // Without a price for the crate: the filling alone, as for a crate you loot (shown apart, sorted after the rest).
+  const fillNet = favor && best && !crate ? best.cost - favor * CRATE_COPPER_PER_FAVOR : null;
+  return { id, c, have, holders, crate, favor, options, best, net, ratio: net == null ? null : perGold(net), fillNet, fillRatio: fillNet == null ? null : perGold(fillNet) };
+}
+// Crates can be traded, so every character's count, whatever its realm or faction: [{ name, n, bank }].
+function crateHolders(id) {
+  const out = [];
+  for (const [k, ch] of Object.entries(state.db.chars)) {
+    const bags = (ch.bags || {})[id] || 0, bank = (ch.bank || {})[id] || 0;
+    if (bags + bank) out.push({ name: ch.name || k, n: bags + bank, bank });
+  }
+  return out;
+}
+// The board's crates column: for an item that fills a crate, what one Merchant's Favor costs when that item's package
+// fills it (the crate, the package with own pieces at what selling them would bring, less the silver; as the Crates
+// dialog). The best crate for the item counts. For a crate itself: filled with its cheapest package.
+// Returns { itemID: { per, fillOnly, best, lines } } or null without the recipe list.
+function crateColumnData(rows) {
+  const book = state.book;
+  if (!book || !Object.keys(book.crates || {}).length) return null;
+  const want = new Set(rows.map(r => String(r.id))), uses = {};
+  for (const [id, cr] of Object.entries(book.crates)) {
+    if (want.has(id)) (uses[id] = uses[id] || []).push(id);
+    for (const [item] of cr.options) if (item && want.has(String(item))) (uses[item] = uses[item] || []).push(id);
+  }
+  if (!Object.keys(uses).length) return {};
+  const ctx = craftContext(state.charKey, "any", { final: "any", steps: crates.steps === "none" ? "learned" : crates.steps });
+  const done = {}, row = id => done[id] || (done[id] = crateRow(id, book.crates[id], ctx));
+  const out = {};
+  for (const [item, ids] of Object.entries(uses)) {
+    const seen = [];
+    for (const id of new Set(ids)) {
+      const x = row(id), o = id === item ? x.best : x.options.find(o => o.item === item);
+      if (!x.favor || !o || o.cost == null) { seen.push({ id, x, o, per: null }); continue; }
+      const fillOnly = !x.crate, net = (fillOnly ? 0 : x.crate.cost) + o.cost - x.favor * CRATE_COPPER_PER_FAVOR;
+      seen.push({ id, x, o, per: Math.max(0, net) / x.favor, fillOnly, self: id === item });
+    }
+    seen.sort((a, b) => (a.per == null) - (b.per == null) || (a.fillOnly ? 1 : 0) - (b.fillOnly ? 1 : 0) || a.per - b.per);
+    const top = seen[0], name = id => book.crates[id].name.replace(/^[^:]+:\s*/, "");
+    const lines = seen.map(e => (e.self ? "Filled with " + (e.o ? itemName(e.o.item) : "?") : name(e.id)) + ": " +
+      (e.per == null ? "no price" : e.per ? crateSilver(e.per) : "free") + (e.fillOnly ? " (crate not counted)" : "") +
+      (!e.self && e.x.best && e.x.best !== e.o ? " (" + itemName(e.x.best.item) + " is cheaper)" : ""));
+    out[item] = { per: top.per, fillOnly: !!top.fillOnly, best: !!(top.o && (top.self || top.x.best === top.o)), self: !!top.self, lines };
+  }
+  return out;
+}
+// Silver per Merchant's Favor, rounded, without a unit: "<1" for less than half a silver.
+const crateSilver = c => c < 50 ? "<1" : String(Math.round(c / 100));
+function crateCell(row, data) {
+  const d = data[row.id];
+  if (!d) return `<td class="prof cratecol"></td>`;
+  const text = d.per == null ? "?" : d.per ? crateSilver(d.per) : "free";
+  return `<td class="prof cratecol"><button type="button" class="use profcell crateuse${d.best ? " best" : ""}${d.fillOnly || d.per == null ? " indirect" : ""}" data-crates="1" title="${esc("Silver per Merchant's Favor\n" + d.lines.join("\n"))}">${esc(text)}</button></td>`;
+}
+function crateFillTip(x) {
+  return x.options.map(o => (o === x.best ? "► " : "   ") + o.n + " × " + (o.item ? itemName(o.item) : o.text) + ": " +
+    (!o.item ? "item not found" : o.cost == null ? "no price" : money(o.cost) || "0c") + (o.have ? " (have " + o.have + ")" : "")).join("\n");
+}
+function crateHowHtml(o, ctx) {
+  const words = [];
+  if (o.own) words.push(o.own >= o.n ? "from stock" : o.own + " from stock");
+  if (o.more) {
+    const maker = o.how === "made" && o.r ? (ctx.makersOf(o.r)[0] || null) : null;
+    words.push(o.how === "made" ? "made" + (maker ? " by " + maker.name : "") : o.how === "merchant" ? "from a merchant" : "bought");
+  }
+  return `<div class="sub">${esc(words.join(", "))}</div>`;
+}
+function renderCrates() {
+  if (!state.db || !state.db.chars[state.charKey]) return;
+  const key = state.charKey, prices = priceBook(key), c = state.db.chars[key];
+  $("crates-have").checked = crates.have;
+  $("crates-nostock").checked = crates.noStock;
+  $("crates-have").disabled = crates.noStock;
+  $("crates-have").parentElement.classList.toggle("off", crates.noStock);
+  $("crates-steps").value = crates.steps;
+  const note = `Payouts from player guides (<a href="https://foreverchanges.pro/merchants-favor" target="_blank" rel="noopener">ForeverChanges</a>,
+    <a href="https://conquestcapped.com/guides/wow-forever/wow-forever-merchants-favor/" target="_blank" rel="noopener">Conquest Capped</a>), white / green crate:
+    Lehrling 5 / 10, Geselle 10 / 20, Experte 15 / 30 Merchant's Favor, plus ${CRATE_COPPER_PER_FAVOR}c per point. Fachmann 20 / 40 is a guess.
+    Not counted: the 50 extra for the first delivery, and the Legacy perk that sometimes doubles a payout.`;
+  $("crates-note").innerHTML = note;
+  const book = state.book;
+  if (!book || !Object.keys(book.crates || {}).length) {
+    $("crates-sub").textContent = book ? "The helper's recipe list has no crates yet: it reads them with the next recipe list (restart the helper after an update)." : "The recipe list is not loaded yet.";
+    $("crates-rows").innerHTML = "";
+    return;
+  }
+  const group = mailGroup(key), names = group.map(k => state.db.chars[k].name || k);
+  const ctx = craftContext(key, "any", { final: "any", steps: crates.steps === "none" ? "learned" : crates.steps }, crates.noStock);
+  let rows = Object.entries(book.crates).map(([id, cr]) => crateRow(id, cr, ctx));
+  if (crates.have && !crates.noStock) rows = rows.filter(x => x.have > 0);
+  const value = { name: x => x.c.name.toLowerCase(), have: x => x.have, favor: x => x.favor, crate: x => x.crate ? x.crate.cost : null,
+    fill: x => x.best ? x.best.cost : null, net: x => x.net, ratio: x => x.ratio }[crates.sort] || (x => x.ratio);
+  const fallback = (a, b) => (b.ratio || 0) - (a.ratio || 0) || (b.fillRatio || 0) - (a.fillRatio || 0);
+  rows.sort((a, b) => {
+    const va = value(a), vb = value(b);
+    if (va == null || vb == null) return (va == null) - (vb == null) || fallback(a, b);
+    return (va < vb ? -1 : va > vb ? 1 : 0) * crates.dir || fallback(a, b);
+  });
+  document.querySelectorAll("#crates th[data-xsort]").forEach(th => th.setAttribute("aria-sort", th.dataset.xsort === crates.sort ? (crates.dir > 0 ? "ascending" : "descending") : "none"));
+  $("crates-sub").textContent = (prices ? "Prices from Auctionator, as of " + ago(prices.at) + ". " : c.auctionator === false ? "Auctionator is not installed, so there are no auction prices. "
+      : "No auction prices yet: in game, /bb sync (with Auctionator's prices from a scan of the auction house). ") +
+    "Each crate with its cheapest package" + (crates.noStock ? ", everything bought." : ", using the stock of " + (names.length > 1 ? names.slice(0, -1).join(", ") + " and " + names[names.length - 1] : names[0]) + " for the fillings, and the crates of all your characters.") +
+    " Hover a filling for all packages.";
+  const tip = `target="_blank" rel="noopener" data-wh-rename-link="false"`;
+  const shortName = n => n.replace(/^[^:]+:\s*/, "");
+  $("crates-rows").innerHTML = rows.map(x => {
+    const q = x.c.quality != null ? "q" + x.c.quality : "";
+    const crateCell = `<a class="name ${q}" href="${WOWHEAD}item=${x.id}" ${tip}>${esc(shortName(x.c.name))}</a><div class="sub">${esc(CRATE_TIER_NAMES[x.c.tier] || "tier unknown")} · ${x.c.quality >= 2 ? "green" : "white"}</div>`;
+    const favor = x.favor == null ? `<span class="sub" title="Tier unknown">?</span>` : CRATE_FAVOR_GUESSED[x.c.tier] ? `<span title="Not confirmed: guessed from the other tiers">${x.favor}?</span>` : String(x.favor);
+    const crate = !x.crate ? `<span class="sub" title="No auction price for the crate">?</span>` : x.crate.mine ? `<span title="Yours: what selling it would bring">${esc(money(x.crate.cost) || "0c")}</span><div class="sub">yours</div>` : esc(money(x.crate.cost) || "0c");
+    const b = x.best;
+    const fill = b ? `<span title="${esc(crateFillTip(x))}">${b.n} × <a class="name" href="${WOWHEAD}item=${b.item}" ${tip}>${esc(itemName(b.item))}</a></span>${crateHowHtml(b, ctx)}`
+      : `<span class="sub" title="${esc(crateFillTip(x))}">no package has a price</span>`;
+    const ratio = x.fillRatio != null ? `<span class="sub" title="No auction price for the crate: the filling alone, as for a crate you loot">${x.fillRatio === Infinity ? "free" : Math.round(x.fillRatio)}<br>crate not counted</span>`
+      : x.ratio == null ? `<span class="sub" title="${esc(!b ? "No package has a price" : "Tier unknown")}">?</span>`
+      : x.ratio === Infinity ? `<span class="gain" title="The delivery's silver pays more than crate and filling cost">free</span>`
+      : `<b>${Math.round(x.ratio)}</b><div class="sub">${esc(money(x.net / x.favor))} each</div>`;
+    return `<tr><td>${crateCell}</td><td class="num"${x.have ? ` title="${esc(x.holders.map(h => h.name + ": " + h.n + (h.bank ? " (" + (h.bank === h.n ? "bank" : h.bank + " in the bank") + ")" : "")).join("\n"))}"` : ""}>${x.have || ""}</td><td class="num">${favor}</td><td class="num">${crate}</td><td>${fill}</td>
+      <td class="num">${b ? esc(money(b.cost) || "0c") : ""}</td><td class="num">${x.net != null ? `<span class="${x.net <= 0 ? "gain" : ""}">${esc(signedMoney(x.net))}</span>` : x.fillNet != null ? `<span class="sub" title="Filling minus the delivery's silver, without the crate">${esc(signedMoney(x.fillNet))}</span>` : ""}</td><td class="num">${ratio}</td></tr>`;
+  }).join("") || `<tr><td colspan="8" class="none">No crate matches these filters.</td></tr>`;
+  try { if (window.$WowheadPower && window.$WowheadPower.refreshLinks) window.$WowheadPower.refreshLinks(); } catch (e) {}
+}
+async function openCrates() {
+  if (!state.db) return;
+  renderCrates();
+  if (sheet !== $("crates")) openSheet($("crates"));
+  $("crates").querySelector(".scroll").scrollTop = 0;
+  if (!state.book) { await loadBook(); renderCrates(); }
+}
+
 // Quest colours as in the game: how hard a quest of that level is for a character of this level.
 function questColour(level, mine) {
   if (!level || !mine) return "";
@@ -1988,6 +2190,10 @@ function sortRows(rows) {
       : r.allQuests.length ? 100 + r.allQuests.length : unknownQuest(r) ? 1 : null;
     return rows.sort((a, b) => { const x = n(a), y = n(b); return x == null || y == null ? (x == null) - (y == null) : (x - y) * state.dir; });
   }
+  if (state.sort === "crates") {     // cost per Merchant's Favor, cheapest first; items that fill no crate last
+    const data = crateColumnData(rows) || {}, n = r => data[r.id] && data[r.id].per != null ? data[r.id].per + (data[r.id].fillOnly ? 1e9 : 0) : null;
+    return rows.sort((a, b) => { const x = n(a), y = n(b); return x == null || y == null ? (x == null) - (y == null) : (x - y) * state.dir; });
+  }
   if (state.sort.startsWith("prof:")) {     // a profession column: by its number, items the profession does not use last
     const id = state.sort.slice(5), n = r => r.profs[id] ? r.profs[id].grey : null;
     return rows.sort((a, b) => { const x = n(a), y = n(b); return x == null || y == null ? (x == null) - (y == null) : (x - y) * state.dir; });
@@ -2072,12 +2278,13 @@ function render() {
 
   const rows = sortRows(visibleRows(all));
   const cols = profColumns(all), info = state.recipeInfo || {};
+  const crateData = crateColumnData(rows);
   document.querySelectorAll("th.prof").forEach(th => th.remove());
   document.querySelector("th[data-sort=decision]").insertAdjacentHTML("beforebegin", cols.map(col => {
     const english = (info.skillsEn || {})[col.id], label = col.name + (english && english !== col.name ? " / " + english : "");
     const icon = PROF_ICONS[col.id], short = esc(col.name.slice(0, 3));
     return `<th class="prof" data-sort="prof:${col.id}" tabindex="0" title="${esc(label)}: skill until which recipes with this item give skill-ups. Click to sort." aria-label="${esc(label)}">${icon ? `<img src="https://wow.zamimg.com/images/wow/icons/medium/${icon}.jpg" alt="${short}" onerror="this.replaceWith(this.alt)">` : short}</th>`;
-  }).join(""));
+  }).join("") + (crateData ? `<th class="prof cratecol" data-sort="crates" tabindex="0" title="Silver per Merchant's Favor when this item fills a crate, crate included. Bold: the crate's cheapest filling. Click a value for the Crates view." aria-label="Crates"><img src="https://wow.zamimg.com/images/wow/icons/medium/inv_crate_02.jpg" alt="Kiste" onerror="this.replaceWith(this.alt)"></th>` : ""));
   $("rows").innerHTML = rows.map(row => {
     const it = row.it, nt = note(row.id);
     const many = row.inBags + row.inBank > 1 && it.sell;
@@ -2091,17 +2298,18 @@ function render() {
       <td class="num">${row.worn || ""}</td>
       <td class="num">${many ? `<span title="For all ${row.inBags + row.inBank}">${esc(money(row.value))}</span><div class="sub" title="For one">@ ${esc(money(it.sell))}</div>` : esc(money(it.sell || 0)) || '<span class="sub">no value</span>'}</td>
       <td class="num">${auctionHtml(row, c)}</td>
-      ${questCell(row)}${cols.map(col => profCell(row, col)).join("")}
+      ${questCell(row)}${cols.map(col => profCell(row, col)).join("")}${crateData ? crateCell(row, crateData) : ""}
       <td>${decisionButtons(it, nt, row.id)}${nt.d === "twink" ? twinkSelect(row.id, it, nt) : ""}</td>
       <td><input type="text" data-role="remark" value="${esc(nt.r || "")}" placeholder="Remark" aria-label="Remark for ${esc(it.name)}"></td>
     </tr>`;
-  }).join("") || `<tr><td colspan="${13 + cols.length}" class="none">Nothing matches these filters.</td></tr>`;
+  }).join("") || `<tr><td colspan="${13 + cols.length + (crateData ? 1 : 0)}" class="none">Nothing matches these filters.</td></tr>`;
 
   document.querySelectorAll("th[data-sort]").forEach(th => {
     th.setAttribute("aria-sort", th.dataset.sort === state.sort ? (state.dir > 0 ? "ascending" : "descending") : "none");
   });
   placeColTools();
   if (sheet === $("craft")) renderCraft();      // new game data, prices or another character
+  if (sheet === $("crates")) renderCrates();
   try { if (window.$WowheadPower && window.$WowheadPower.refreshLinks) window.$WowheadPower.refreshLinks(); } catch (e) {}
 }
 
@@ -2159,6 +2367,7 @@ function loadText(text) {
   $("app").classList.remove("hidden");
   $("twinks-open").classList.toggle("hidden", !SERVED);      // the helper keeps the twinks
   $("craft-open").classList.toggle("hidden", !SERVED);       // the recipe list comes from the helper
+  $("crates-open").classList.toggle("hidden", !SERVED);      // so do the crates
   render();
   setStatus();
   viewFromUrl();
@@ -2252,7 +2461,7 @@ function sortByProf(e) {
   const th = e.target.closest("th.prof[data-sort]");
   if (!th || (e.type === "keydown" && e.key !== "Enter" && e.key !== " ")) return;
   e.preventDefault();
-  if (state.sort === th.dataset.sort) state.dir = -state.dir; else { state.sort = th.dataset.sort; state.dir = -1; }
+  if (state.sort === th.dataset.sort) state.dir = -state.dir; else { state.sort = th.dataset.sort; state.dir = state.sort === "crates" ? 1 : -1; }      // crates: cheapest first
   render();
   const again = document.querySelector(`th[data-sort="${state.sort}"]`);
   if (again && e.type === "keydown") again.focus();
@@ -2272,6 +2481,7 @@ $("rows").addEventListener("click", e => {
   if (again) again.focus();
 });
 $("rows").addEventListener("click", e => {
+  if (e.target.closest("button[data-crates]")) { openCrates(); return; }
   const btn = e.target.closest("button[data-prof]"), tr = btn && btn.closest("tr[data-id]");
   if (!tr) return;
   const row = buildRows().find(r => String(r.id) === tr.dataset.id);
@@ -2279,6 +2489,15 @@ $("rows").addEventListener("click", e => {
 });
 $("recipes-close").onclick = () => closeSheet();
 $("craft-open").onclick = () => openCraft();
+$("crates-open").onclick = () => openCrates();
+$("crates-close").onclick = () => closeSheet();
+$("crates-steps").onchange = e => { crates.steps = e.target.value; saveCrates(); renderCrates(); };
+for (const [id, field] of [["crates-have", "have"], ["crates-nostock", "noStock"]]) $(id).onchange = e => { crates[field] = e.target.checked; saveCrates(); renderCrates(); };
+document.querySelectorAll("#crates th[data-xsort]").forEach(th => {
+  const go = () => { if (crates.sort === th.dataset.xsort) crates.dir = -crates.dir; else { crates.sort = th.dataset.xsort; crates.dir = th.dataset.xsort === "name" ? 1 : -1; } saveCrates(); renderCrates(); };
+  th.onclick = go;
+  th.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } };
+});
 $("craft-close").onclick = () => closeSheet();
 $("craft-rows").addEventListener("click", e => {
   const btn = e.target.closest("button[data-plan]");
