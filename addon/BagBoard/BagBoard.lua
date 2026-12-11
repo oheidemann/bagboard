@@ -43,7 +43,9 @@ local function noteFor(itemID)
   local edit = edits and edits[itemID]
   if type(edit) ~= "table" then return note end
   local d = edit.d ~= "" and edit.d or nil
-  return { d = d, r = note and note.r, n = note and note.n, t = d == "twink" and note and note.d == "twink" and note.t or nil }
+  local same = note and note.d == d      -- an amount belongs to the decision it came with
+  return { d = d, r = note and note.r, n = note and note.n, t = d == "twink" and same and note.t or nil,
+    k = same and note.k or nil, s = same and note.s or nil }
 end
 local bankOpen = false
 local scanQueued = false
@@ -800,6 +802,16 @@ local DECISION = {
   twink = { "Twink", 0.44, 0.70, 0.88 },
 }
 
+-- How many of an item the character has, bags and bank.
+local function haveCount(itemID, bagsOnly)
+  local get = (C_Item and C_Item.GetItemCount) or GetItemCount
+  local n = plain(try(get, itemID, not bagsOnly))
+  return type(n) == "number" and n or nil
+end
+
+-- What to do with what is beyond the amount: the line under the decision, in the rest's colour.
+local SELL = { auction = { "at the auction house", 0.94, 0.75, 0.35 }, toss = { "to a merchant", 0.88, 0.41, 0.35 } }
+
 local function addNoteLines(tooltip, itemID)
   if type(itemID) ~= "number" then return end
   local note = noteFor(itemID)
@@ -808,7 +820,15 @@ local function addNoteLines(tooltip, itemID)
   if d then
     local label = d[1]
     if note.d == "twink" and type(note.t) == "string" and note.t ~= "" then label = "Send to " .. note.t end
+    local have, bags, sell
+    if type(note.k) == "number" then
+      have, bags = haveCount(itemID), haveCount(itemID, true)
+      label = label .. " " .. note.k .. (have and (" of " .. have) or "")
+      if have and bags and have > bags then label = label .. " (bags " .. bags .. ", bank " .. (have - bags) .. ")" end
+      sell = SELL[note.s] and have and have > note.k and SELL[note.s]
+    end
     tooltip:AddLine("BagBoard: " .. label, d[2], d[3], d[4])
+    if sell then tooltip:AddLine("Sell " .. (have - note.k) .. " " .. sell[1], sell[2], sell[3], sell[4]) end
   end
   local r = type(note.r) == "string" and note.r ~= "" and note.r or nil
   local n = type(note.n) == "string" and note.n ~= "" and note.n or nil
@@ -1000,7 +1020,8 @@ local function checkSales()
   for i = #sigs, #old - shift + 1, -1 do          -- last one first, so that the numbers below stay valid
     local id = ids[i]
     local note = noteFor(id)
-    if type(note) == "table" and GUARDED[note.d] and not sellAllowed[id] then
+    local have = type(note) == "table" and type(note.k) == "number" and haveCount(id)
+    if type(note) == "table" and GUARDED[note.d] and not sellAllowed[id] and not (have and have >= note.k) then
       local can = type(BuybackItem) == "function"
       if can then pcall(BuybackItem, i) end
       askSell(id, links[i], note.d, can, counts[i])
@@ -1037,7 +1058,7 @@ sellToss = function(run)
   if not merchantOpen or (DB and DB.noAutoSell) then return end
   local use = C_Container and C_Container.UseContainerItem
   if type(use) ~= "function" then return end
-  run = run or { stacks = 0, copper = 0, priced = true, tried = {}, worthless = {}, names = {} }
+  run = run or { stacks = 0, copper = 0, priced = true, tried = {}, worthless = {}, names = {}, sold = {} }
   local step, more = 0, false
   for _, bag in ipairs(bagIDs()) do
     for slot = 1, try(C_Container.GetContainerNumSlots, bag) or 0 do
@@ -1045,7 +1066,15 @@ sellToss = function(run)
       local id = type(info) == "table" and plain(info.itemID) or nil
       local note = id and noteFor(id)
       local where = bag .. ":" .. slot
-      if type(note) == "table" and note.d == "toss" and not run.tried[where] and not plain(info.isLocked) then
+      -- Toss, and what is beyond the amount to keep of an item whose rest is Toss: whole stacks only, as long as
+      -- the amount stays (bags and bank, less what this visit sold already).
+      local surplus = false
+      if type(note) == "table" and note.s == "toss" and type(note.k) == "number" then
+        local have = haveCount(id)
+        local stack = plain(info.stackCount) or 1
+        surplus = have and have - (run.sold[id] or 0) - stack >= note.k
+      end
+      if type(note) == "table" and (note.d == "toss" or surplus) and not run.tried[where] and not plain(info.isLocked) then
         local price = plain((select(11, try(C_Item and C_Item.GetItemInfo, id))))
         local link = plain(info.hyperlink) or ("item " .. id)
         if plain(info.hasNoValue) or price == 0 then
@@ -1060,6 +1089,7 @@ sellToss = function(run)
           step = step + 1
           if pcall(use, bag, slot) then
             run.stacks = run.stacks + 1
+            run.sold[id] = (run.sold[id] or 0) + (plain(info.stackCount) or 1)
             if type(price) == "number" then
               run.copper = run.copper + price * (plain(info.stackCount) or 1)
             else
@@ -1075,7 +1105,7 @@ sellToss = function(run)
     return
   end
   if run.stacks > 0 then
-    out("sold " .. run.stacks .. (run.stacks == 1 and " stack" or " stacks") .. " marked \"Toss\""
+    out("sold " .. run.stacks .. (run.stacks == 1 and " stack" or " stacks") .. " marked \"Toss\" or beyond the amount to keep"
       .. (run.priced and (" for " .. coins(run.copper)) or "") .. ". /bb autosell switches this off.")
   end
   if #run.names > 0 then

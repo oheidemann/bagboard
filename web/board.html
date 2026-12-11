@@ -172,6 +172,10 @@
   .decide.auto button[data-dec=keep][aria-pressed=true] { color: var(--good); }
   .decide.auto button[data-dec=twink][aria-pressed=true] { color: var(--info); }
 
+  .amount { display: flex; gap: 6px; align-items: baseline; margin-top: 4px; white-space: nowrap; }
+  .amount input { width: 64px; }
+  .amount b { color: var(--gold); font-weight: 600; }
+
   /* ---------- Notes column ---------- */
   td.notes { white-space: nowrap; }
   td.notes svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; display: block; }
@@ -648,8 +652,9 @@ const SERVED = location.protocol === "http:" || location.protocol === "https:";
 // A change is { char: character or null for a legacy note, id: itemId, and d, r or remove }.
 // A note's fields: decision, the player's remark, twink to send to, "a": "auto" on a decision set by the helper's rules,
 // "off" where the player cleared a recommendation (without "a" the player decided), and "n", the rules' own note
-// (skill-ups, food), which only the helper writes.
-const NOTE_FIELDS = ["d", "r", "t", "a", "n"];
+// (skill-ups, food), which only the helper writes. With Keep and Twink: "k", how many (empty: all), and "s", what
+// becomes of the rest ("auction" or "toss"; the addon sells Toss stacks beyond the amount at a merchant).
+const NOTE_FIELDS = ["d", "r", "t", "a", "n", "k", "s"];
 let notesTimer = null, notesFailed = false;
 let unsent = [];    // changes not sent yet
 let sending = [];   // changes in the request that is under way
@@ -660,6 +665,7 @@ function applyChanges(notes, changes) {
     if (!c.remove) for (const f of NOTE_FIELDS) if (f in c) next[f] = c[f];
     for (const f of NOTE_FIELDS) if (!next[f]) delete next[f];
     if (next.a === "auto" && !next.d) delete next.a;
+    if (next.d !== "keep" && next.d !== "twink") { delete next.k; delete next.s; }
     if (!next.d && !next.r && !next.a && !next.n) delete bucket[c.id]; else bucket[c.id] = next;
   }
 }
@@ -691,7 +697,7 @@ function assignLegacy() {
   change(changes);
 }
 const notesSignature = n => {
-  const bucket = b => Object.keys(b).map(k => [k, (b[k] || {}).d || "", (b[k] || {}).r || "", (b[k] || {}).t || "", (b[k] || {}).a || "", (b[k] || {}).n || ""]);
+  const bucket = b => Object.keys(b).map(k => [k, (b[k] || {}).d || "", (b[k] || {}).r || "", (b[k] || {}).t || "", (b[k] || {}).a || "", (b[k] || {}).n || "", (b[k] || {}).k || "", (b[k] || {}).s || ""]);
   return JSON.stringify([bucket(n.legacy), Object.keys(n.chars).sort().filter(k => Object.keys(n.chars[k]).length).map(k => [k, bucket(n.chars[k])])]);
 };
 function adoptNotes(notes, mtime) {
@@ -2539,6 +2545,14 @@ function decisionButtons(it, nt, id) {
   return `<div class="decide${auto ? " auto" : ""}" role="group" aria-label="Decision for ${esc(it.name)}">` + DECISIONS.filter(([v]) => v).map(([v, l]) =>
     `<button type="button" data-dec="${v}" aria-pressed="${nt.d === v}" aria-label="${l}${nt.d === v && auto ? " (recommended)" : ""}" title="${esc(hint(v))}"><svg viewBox="0 0 18 18" aria-hidden="true">${DECISION_ICONS[v]}</svg></button>`).join("") + `</div>`;
 }
+// Under Keep and Twink: how many, and what becomes of the rest. Changing the amount makes the decision the player's.
+function amountField(id, it, nt, have) {
+  const rest = { auction: "Auction", toss: "Toss" }[nt.s];
+  const over = nt.k && have > +nt.k;
+  return `<div class="amount"><input type="number" min="0" step="1" data-role="amount" value="${esc(nt.k || "")}" placeholder="all"
+    title="How many to ${nt.d === "twink" ? "send" : "keep"}; empty: all" aria-label="How many of ${esc(it.name)} to ${nt.d === "twink" ? "send" : "keep"}">
+    <span class="sub">of ${have}</span></div>${rest ? `<div class="sub">rest: ${over ? `<b>${rest}</b> ${have - nt.k}` : rest}</div>` : ""}`;
+}
 // The dropdown under a "Twink" decision: which character the item goes to.
 function twinkSelect(id, it, nt) {
   const best = twinkFor(id);
@@ -2554,7 +2568,7 @@ function render() {
     el.innerHTML = state.market ? "Prices marked ≈: market value of " + esc(houseName(state.market.house)) + " as of " + esc(marketDate()) + ". " + MARKET_CREDIT + "." : "";
   });
   const active = document.activeElement;
-  if (active && active.matches && active.matches("td input[type=text]")) { state.renderPending = true; return; }
+  if (active && active.matches && active.matches("td input[type=text], td input[type=number]")) { state.renderPending = true; return; }
   state.renderPending = false;
   const c = state.db.chars[state.charKey];
   const all = buildRows();
@@ -2617,7 +2631,7 @@ function render() {
       <td class="num">${many ? `<span title="For all ${row.inBags + row.inBank}">${esc(money(row.value))}</span><div class="sub" title="For one">@ ${esc(money(it.sell))}</div>` : esc(money(it.sell || 0)) || '<span class="sub">no value</span>'}</td>
       <td class="num">${auctionHtml(row, c)}</td>
       ${questCell(row)}${cols.map(col => profCell(row, col)).join("")}${crateData ? crateCell(row, crateData) : ""}
-      <td>${decisionButtons(it, nt, row.id)}${nt.d === "twink" ? twinkSelect(row.id, it, nt) : ""}</td>
+      <td>${decisionButtons(it, nt, row.id)}${nt.d === "twink" ? twinkSelect(row.id, it, nt) : ""}${nt.d === "keep" || nt.d === "twink" ? amountField(row.id, it, nt, row.inBags + row.inBank) : ""}</td>
       <td class="notes">${notesCell(nt, it)}</td>
     </tr>`;
   }).join("") || `<tr><td colspan="${13 + cols.length + (crateData ? 1 : 0)}" class="none">Nothing matches these filters.</td></tr>`;
@@ -2875,6 +2889,12 @@ $("rows").addEventListener("click", e => {
 });
 $("rows").addEventListener("change", e => {
   const tr = e.target.closest("tr[data-id]");
+  if (tr && e.target.dataset.role === "amount") {
+    const v = e.target.value.trim(), n = Math.floor(+v);
+    setNote(tr.dataset.id, { k: v === "" || !(n >= 0) ? "" : String(n), a: "" });    // the player's amount: the decision is theirs now
+    render();
+    return;
+  }
   if (!tr || e.target.dataset.role !== "twink") return;
   setNote(tr.dataset.id, { t: e.target.value, a: "" });      // a recommended twink that was changed is the player's own
   render();

@@ -17,6 +17,7 @@ import glob
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -51,7 +52,8 @@ TWINKS = {}         # per profession (skill line ID) the characters its material
 PROF_ORDER = []     # professions (skill line IDs), the one that wins an item first
 MAX_NOTES_BYTES = 2_000_000
 NOTES_LOCK = threading.Lock()       # one notes change at a time
-NOTE_FIELDS = ("d", "r", "t", "a", "n")  # decision, the player's remark, twink to send to, automatic, the rules' note
+NOTE_FIELDS = ("d", "r", "t", "a", "n", "k", "s")  # decision, the player's remark, twink to send to, automatic, the rules' note,
+# how many to keep or send (empty: all), and what to do with the rest ("auction" or "toss")
 # "a" is "auto" on a decision the page set by its rules (it may replace or remove that one again) and "off" on an
 # item whose recommendation the player cleared (no rule sets one again). Anything else was decided by the player.
 DECISIONS = ("keep", "forever", "auction", "toss", "twink")
@@ -398,6 +400,10 @@ def write_lua(notes):
                 fields.append("r = " + lua_string(note["r"]))
             if note.get("n"):
                 fields.append("n = " + lua_string(note["n"]))
+            if note.get("k", "").isdigit() and note.get("d") in ("keep", "twink"):
+                fields.append("k = %d" % int(note["k"]))
+                if note.get("s") in ("auction", "toss"):
+                    fields.append("s = " + lua_string(note["s"]))
             if note.get("t") and note.get("d") == "twink":
                 fields.append("t = " + lua_string(note["t"]))
             if fields:
@@ -663,6 +669,9 @@ def merge_notes(changes):
                     note.pop(field, None)
             if note.get("a") == "auto" and not note.get("d"):
                 note.pop("a")
+            if note.get("d") not in ("keep", "twink"):
+                note.pop("k", None)     # an amount belongs to keeping and sending only
+                note.pop("s", None)
             note.pop("ra", None)    # the automatic remark of version 1.6 and before, now "n"
             if note.get("d") or note.get("r") or note.get("a") or note.get("n"):
                 bucket[item] = note
@@ -716,6 +725,7 @@ SPEC_FOOD = {"WARRIOR": (MELEE, MELEE, TANK), "PALADIN": (HEALER, TANK, MELEE), 
 DEFAULT_SPECS = {"WARRIOR": (0,), "PALADIN": (2,), "HUNTER": (0,), "ROGUE": (0,), "PRIEST": (2,), "SHAMAN": (0, 1),
                  "MAGE": (0,), "WARLOCK": (0,), "DRUID": (0, 1)}
 FOOD_LEVEL_LIMIT = 55       # dishes from this level on are not planned (the player sells them)
+FOOD_PER_CHAR = 20          # dishes kept per character and planned dish (15 minutes each: five hours of buff)
 # The tables do not say at which skill a recipe is learned, only where it turns yellow. Recipes are learned some
 # 5 to 35 points before that, so one whose yellow is more than this above a character's skill is out of reach.
 REC_REACH = 50
@@ -768,6 +778,17 @@ def skill_colour(recipe, rank):
     return 1 if rank < grey else 0
 
 
+def crafts_to_grey(recipe, rank, cap):
+    """About how many crafts a recipe takes from the skill "rank" until it turns grey or the skill reaches its cap:
+    one point per craft while orange, fewer while yellow and green (the chance of a point falls towards grey)."""
+    yellow, grey = min(recipe.get("yellow") or 0, cap), min(recipe.get("grey") or 0, cap)
+    middle = yellow + (grey - yellow) // 2
+    crafts = max(0, yellow - rank)
+    crafts += max(0, middle - max(rank, yellow)) * 1.25
+    crafts += max(0, grey - max(rank, middle)) * 2.5
+    return math.ceil(crafts)
+
+
 def mask_classes(mask):
     """The classFile names in a class mask of the client tables."""
     return [name for bit, name in enumerate(CLASS_FILES) if mask >> bit & 1]
@@ -818,6 +839,13 @@ def recommend(chars, me, item, it, cache, order):
                 return sk.get("rank") or 0
         return None
 
+    def max_of(key, name):
+        skills = chars[key].get("skills")
+        for sk in (skills.values() if isinstance(skills, dict) else []):
+            if isinstance(sk, dict) and sk.get("name") == name:
+                return sk.get("max")
+        return None
+
     def name_of(key):
         return chars[key].get("name") or key
 
@@ -847,8 +875,14 @@ def recommend(chars, me, item, it, cache, order):
                     tries.append((key, False, colour, useful))
         for key, chose, colour, useful in tries:
             score = place * 10 ** 8 + (10 ** 7 if chose else 0) + colour * 10 ** 5 + (10 ** 4 if key == me else 0) + useful
+            # How many of the item the skill-ups take: the recipe that needs fewest of it per craft (the most
+            # crafts among those), until it turns grey or the skill reaches the character's current cap.
+            rank, cap = rank_of(key, name) or 0, max_of(key, name) or 75
+            ways = [(r.get("qty") or 1, -crafts_to_grey(r, rank, cap)) for r in recipes if skill_colour(r, rank) > 0]
+            qty, crafts = min(ways) if ways else (0, 0)
+            need = qty * -crafts
             found.append({"score": score, "key": key, "skill": skill, "name": name or "a profession", "set": chose,
-                          "colour": colour, "useful": useful, "rank": rank_of(key, name)})
+                          "colour": colour, "useful": useful, "rank": rank_of(key, name), "need": need})
     if not found:
         return None
     found.sort(key=lambda c: -c["score"])
@@ -862,8 +896,8 @@ def recommend(chars, me, item, it, cache, order):
         "gives" if best["useful"] == 1 else "give", COLOUR_WORDS[best["colour"]],
         ", profession not learned yet" if best["rank"] is None else " at skill %d" % best["rank"])
     if best["key"] == me:
-        return {"d": "keep", "t": "", "skill": best["name"], "why": gain + " to this character" + also}
-    return {"d": "twink", "t": best["key"], "skill": best["name"],
+        return {"d": "keep", "t": "", "skill": best["name"], "k": best["need"], "why": gain + " to this character" + also}
+    return {"d": "twink", "t": best["key"], "skill": best["name"], "k": best["need"],
             "why": gain + " to " + name_of(best["key"]) + (", the character set for it" if best["set"] else "") + also}
 
 
@@ -999,8 +1033,13 @@ def food_plan(chars, cache, db):
                 entry = planned[dish]
                 who = [name_of(k) for k in entry["now"]] + ["%s (in %d lvl)" % (name_of(k), n) for k, n in entry["next"]]
                 texts.append("%s: %s" % (", ".join(who), (info.get(dish) or [dishes[dish]["name"]])[0]))
+            need = 0
+            for dish, material in wanted[item]:
+                eaters = len(planned[dish]["now"]) + len(planned[dish]["next"])
+                per = dict((str(i), n) for i, n in reagents.get(str(dishes[dish]["id"]), [])).get(item, 1) if material else 1
+                need += math.ceil(eaters * FOOD_PER_CHAR * per / (dishes[dish].get("n") or 1 if material else 1))
             dish, material = wanted[item][0]
-            plan[(key, item)] = {"remark": "; ".join(texts), "dish": dish, "material": material,
+            plan[(key, item)] = {"remark": "; ".join(texts), "dish": dish, "material": material, "need": need,
                                  "now": planned[dish]["now"], "next": [k for k, _ in planned[dish]["next"]]}
     edible = set(food)
     for item, recipes in items.items():
@@ -1047,12 +1086,12 @@ def food_decision(key, item, it, plan, cook, chars, edible, db):
     why = "food: " + entry["remark"]
     if entry["material"]:
         if not cook or cook == key:
-            return {"d": "keep", "t": "", "why": why}
-        return {"d": "twink", "t": cook, "why": why + "; %s cooks" % (chars[cook].get("name") or cook)}
+            return {"d": "keep", "t": "", "k": entry["need"], "why": why}
+        return {"d": "twink", "t": cook, "k": entry["need"], "why": why + "; %s cooks" % (chars[cook].get("name") or cook)}
     eaters = entry["now"]       # food is sent once it can be eaten, not before
     if key in eaters or not eaters:
-        return {"d": "keep", "t": "", "why": why}
-    return {"d": "twink", "t": eaters[0], "why": why}
+        return {"d": "keep", "t": "", "k": entry["need"], "why": why}
+    return {"d": "twink", "t": eaters[0], "k": entry["need"], "why": why}
 
 
 def apply_recommendations():
@@ -1084,6 +1123,10 @@ def apply_recommendations():
                         rec = recommend(chars, key, str(item), it, cache, order)
                         if not rec and not it.get("bound"):
                             rec = food_decision(key, str(item), it, plan, cook, chars, edible, db)
+                        elif rec and rec.get("k") and (key, str(item)) in plan:
+                            rec["k"] += plan[(key, str(item))]["need"]      # skill-ups and food both
+                        if rec and rec.get("k") and rec["d"] in ("keep", "twink"):
+                            rec["s"] = sale_decision(str(item), it, db) or ""
                         recs[str(item)] = rec
                 # The rules' note ("n", the player's remark "r" is never touched): "Skill <profession>" for
                 # skill-ups, and the food plan.
@@ -1104,15 +1147,17 @@ def apply_recommendations():
                         continue        # the player's own
                     rec = recs.get(item)
                     d, t = (rec["d"], rec.get("t", "")) if rec else ("", "")
+                    k = str(rec["k"]) if rec and rec.get("k") else ""
+                    s = rec.get("s", "") if rec else ""
                     if rec:
                         reasons.setdefault(key, {})[item] = rec["why"]
-                    if (note.get("d") or "") != d or (note.get("t") or "") != t:
-                        changes.append({"char": key, "id": item, "d": d, "t": t, "a": "auto" if d else ""})
+                    if (note.get("d") or "", note.get("t") or "", note.get("k") or "", note.get("s") or "") != (d, t, k, s):
+                        changes.append({"char": key, "id": item, "d": d, "t": t, "k": k, "s": s, "a": "auto" if d else ""})
                 # an automatic decision on an item the character no longer has goes; a remark on it stays
                 carried = set(str(i) for i in items) if isinstance(items, dict) else set()
                 for item, note in bucket.items():
                     if isinstance(note, dict) and note.get("a") == "auto" and item not in carried:
-                        changes.append({"char": key, "id": item, "d": "", "t": "", "a": ""})
+                        changes.append({"char": key, "id": item, "d": "", "t": "", "k": "", "s": "", "a": ""})
             return changes
 
         before = notes_mtime()

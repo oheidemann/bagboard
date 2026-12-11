@@ -331,6 +331,29 @@ expect("second step sells the rest, the one without a price stays", left == 0 an
 fire("MERCHANT_CLOSED")
 BagBoardNotes.chars[key][5075] = nil
 BAGS[0] = keepBags; BAGS[1][6] = {2589, 20}
+-- Keep 6 of 26 (stacks of 20 and 6), the rest Toss: the stack of 20 is sold, the sell guard lets it go.
+function GetItemCount(id, withBank)        -- bag 5 is the bank here
+  local n = 0
+  for b, bag in pairs(BAGS) do
+    if withBank or b ~= 5 then for _, s in ipairs(bag) do if s and s[1] == id then n = n + s[2] end end end
+  end
+  return n
+end
+BagBoardNotes.chars[key][2453] = { d = "keep", k = 6, s = "toss" }
+POPUPS = {}
+fire("MERCHANT_SHOW"); runTimers(2)
+expect("beyond the amount to keep: one stack sold, no question", GetItemCount(2453, true) == 6 and #POPUPS == 0)
+BagBoardNotes.chars[key][2453].k = 2
+lines = {}
+HOOKS[1](tip, { id = 2453 })
+expect("the tooltip names the amount and what to sell", lines[1] == "BagBoard: Keep 2 of 6" and lines[2] == "Sell 4 to a merchant")
+BagBoardNotes.chars[key][3356] = { d = "keep", k = 10, s = "auction" }
+lines = {}
+HOOKS[1](tip, { id = 3356 })
+expect("the tooltip splits bags and bank", lines[1] == "BagBoard: Keep 10 of 40 (bags 0, bank 40)" and lines[2] == "Sell 30 at the auction house")
+BagBoardNotes.chars[key][3356] = nil
+fire("MERCHANT_CLOSED")
+BagBoardNotes.chars[key][2453] = nil
 TooltipUtil = { GetDisplayedItem = function() return "Item 4306", "|cffffffff|Hitem:4306::::|h[Item 4306]|h|r" end }
 SlashCmdList["BAGBOARD"]("clear")
 expect("/bb clear for the item under the mouse", edits[4306] and edits[4306].d == "")
