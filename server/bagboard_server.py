@@ -46,6 +46,7 @@ GAME = ""           # the game folder
 ADDON_DIR = ""      # the installed addon
 NOTES_LUA = ""      # read by the addon at login and /reload
 SAVED_FILE = ""     # the addon's data file if one was chosen, otherwise it is looked up in the game folder
+TSM_HOUSE = ""      # the TradeSkillMaster auction house whose prices are fetched, "" for none
 TWINKS = {}         # per profession (skill line ID) the characters its materials go to, first one first
 PROF_ORDER = []     # professions (skill line IDs), the one that wins an item first
 MAX_NOTES_BYTES = 2_000_000
@@ -66,7 +67,7 @@ RECIPE_LOCALE = "deDE"              # language of the recipe and profession name
 RECIPE_ENGLISH = "enUS"             # the English names are kept as well ("en", "skillsEn")
 RECIPE_CACHE = os.path.join(DATA, "recipe-cache.json")
 RECIPE_CHECK = 7 * 86400            # ask once a week whether there is a newer game build
-RECIPE_FORMAT = 7                   # raise this when the cache file's layout changes, to build it again
+RECIPE_FORMAT = 8                   # raise this when the cache file's layout changes, to build it again
 RECIPE_RETRY = 3600                 # after a failed download
 USER_AGENT = "BagBoard-helper"
 # Abgefangene Kisten (waylaid crates): the tier is only in the name; the payout per tier is on the page.
@@ -75,6 +76,20 @@ CRATE_TIERS = (("lehrling", 1), ("gesell", 2), ("experte", 3), ("fachmann", 4),
 # Packages whose name in the crate's text differs from the item's name (build 1.60.1.71139).
 CRATE_ALIASES = {"bergsilbersalbei": 13465, "handvoll kupferbolzen": 4359}
 PACKAGE_LINE = re.compile(r"- \$M(\d+) ([^\n|]+)")
+# Handwerksverfügungen (craftsman's writs): an item that starts a quest asking for the crafted item in its name, paid in
+# reputation with the same faction as the crates. The amount asked for is only in the quest text (on the game's servers):
+# 1 except where listed here, as read in game. Writs whose item has another name in the tables (build 1.60.1.71309):
+WRIT_PREFIXES = ("Handwerksverfügung: ", "Craftsman's Writ: ")
+WRIT_COUNTS = {264037: 200}                 # Gefertigtes robustes Geschoss
+WRIT_ALIASES = {264071: 7928, 264084: 10501, 264086: 4852, 264096: 8210, 264137: 18645}
+# Market prices from TradeSkillMaster's public data (https://tradeskillmaster.com/public-data): one CSV per auction
+# house, free for tools like this with the credit "Pricing data from TradeSkillMaster" wherever the prices are shown,
+# at most one download per update of the file (every few hours). Off until a house is chosen in Settings.
+TSM_BASE = "https://public-data.tradeskillmaster.com/forever/"
+TSM_HOUSES = ("eu/normal-horde", "eu/normal-alliance", "eu/pvp-horde", "eu/pvp-alliance",
+              "us/normal-horde", "us/normal-alliance", "us/pvp-horde", "us/pvp-alliance")   # the files there, Dec 2026
+TSM_FILE = os.path.join(DATA, "tsm-prices.json")
+TSM_CHECK = 3600                    # ask every hour whether the file changed (a conditional request, no download)
 ALLOWED_HOSTS = {"localhost:%d" % PORT, "127.0.0.1:%d" % PORT}
 
 
@@ -118,7 +133,7 @@ def load_config():
 
 
 def apply_config():
-    global GAME, ADDON_DIR, NOTES_LUA, SAVED_FILE, TWINKS, PROF_ORDER
+    global GAME, ADDON_DIR, NOTES_LUA, SAVED_FILE, TWINKS, PROF_ORDER, TSM_HOUSE
     config = load_config()
     GAME = os.environ.get("BAGBOARD_WOW_DIR") or str(config.get("gameDir") or "") or GAME_DEFAULT
     ADDON_DIR = os.path.join(GAME, "Interface", "AddOns", "BagBoard")
@@ -132,12 +147,13 @@ def apply_config():
         PROF_ORDER = clean_prof_order(config.get("profOrder") or [])
     except ValueError:
         PROF_ORDER = []
+    TSM_HOUSE = config.get("tsmHouse") if config.get("tsmHouse") in TSM_HOUSES else ""
 
 
 def settings_state():
     return {"gameDir": GAME, "gameDirFromEnv": bool(os.environ.get("BAGBOARD_WOW_DIR")), "savedFile": SAVED_FILE,
             "reading": saved_file() or "", "addonDir": ADDON_DIR, "addon": addon_state(), "twinks": TWINKS,
-            "profOrder": PROF_ORDER}
+            "profOrder": PROF_ORDER, "tsmHouse": TSM_HOUSE, "tsmHouses": TSM_HOUSES}
 
 
 def clean_prof_order(value):
@@ -200,12 +216,18 @@ def save_settings(new):
         config["twinks"] = clean_twinks(new["twinks"])
     if "profOrder" in new:
         config["profOrder"] = clean_prof_order(new["profOrder"])
+    if "tsmHouse" in new:
+        if new["tsmHouse"] not in TSM_HOUSES + ("",):
+            raise ValueError("Unknown auction house.")
+        config["tsmHouse"] = new["tsmHouse"]
     os.makedirs(DATA, exist_ok=True)
     temp = CONFIG + ".tmp"
     with open(temp, "w", encoding="utf-8") as f:
         json.dump(config, f, ensure_ascii=False, indent=1)
     os.replace(temp, CONFIG)
     apply_config()
+    if "tsmHouse" in new and MARKET:
+        MARKET.wake.set()           # fetch the chosen house now
     if "savedFile" in new or "gameDir" in new:
         with NOTES_LOCK:
             write_lua(load_notes())     # the addon in the chosen game folder, if it is installed there
@@ -398,7 +420,7 @@ def write_lua(notes):
 
 
 def price_ids():
-    """Every item a recipe uses or makes, every crate and what fills it, that can be traded, from the recipe list;
+    """Every item a recipe uses or makes, every crate and what fills it, every writ and what it asks for, that can be traded, from the recipe list;
     empty without it."""
     cache = RECIPES.cache if RECIPES else {}
     info = cache.get("info") or {}
@@ -406,6 +428,8 @@ def price_ids():
     ids |= {r["makes"] for recipes in (cache.get("items") or {}).values() for r in recipes if r.get("makes")}
     crates = cache.get("crates") or {}
     ids |= {int(c) for c in crates} | {o[0] for c in crates.values() for o in c.get("options", []) if o[0]}
+    writs = cache.get("writs") or {}
+    ids |= {int(w) for w in writs} | {w["item"] for w in writs.values() if w.get("item")} | {int(i) for i in (cache.get("sealed") or {}).values()}
     return sorted(i for i in ids if not (info.get(str(i)) or [0, 0, 0])[2])
 
 
@@ -908,7 +932,7 @@ def build_recipes(version):
     """Downloads ten client tables once and turns them into: item id -> the recipes that use it.
     Each recipe also names the item it makes, so that the page can follow an item one step further, and the skill
     at which it can be learned where the tables say so (learn). Also: the items that need a skill only some classes
-    can learn (needs), and the crates that are filled for Merchant's Favor (crates)."""
+    can learn (needs), the crates that are filled for Merchant's Favor (crates) and the writs that pay reputation (writs)."""
     # Categories 11 and 9 are the professions and secondary skills; class spells with reagents are left out.
     lines = {int(r["ID"]): (r["DisplayName_lang"], int(r["ParentSkillLineID"] or 0))
              for r in wago_table("SkillLine", version, RECIPE_LOCALE)
@@ -983,6 +1007,12 @@ def build_recipes(version):
         print("No crates: %s" % e)
         crates = {}
     priced |= {int(c) for c in crates} | {o[0] for c in crates.values() for o in c["options"] if o[0]}
+    product_skill = {}
+    for spell, line in sorted(seen):
+        if spell in makes:
+            product_skill.setdefault(makes[spell], line)
+    writs, sealed = build_writs(sparse, product_skill)
+    priced |= {int(w) for w in writs} | {w["item"] for w in writs.values() if w["item"]} | set(sealed.values())
     info = {str(r["ID"]): [r["Display_lang"], int(r.get("OverallQualityID") or 0), 1 if r.get("Bonding") in ("1", "4") else 0,
                            int(r.get("SellPrice") or 0)]
             for r in sparse if int(r["ID"]) in priced and r["Display_lang"]}
@@ -1008,7 +1038,8 @@ def build_recipes(version):
     now = int(time.time())
     return {"format": RECIPE_FORMAT, "made": made, "version": version, "product": WAGO_PRODUCT, "locale": RECIPE_LOCALE, "source": WAGO,
             "fetched": now, "checked": now, "recipes": len(seen), "skills": skills, "skillsEn": skills_en, "items": items,
-            "needs": needs, "reagents": recipe_reagents, "info": info, "crates": crates}
+            "needs": needs, "reagents": recipe_reagents, "info": info, "crates": crates,
+            "writs": writs, "sealed": {str(t): i for t, i in sealed.items()}}
 
 
 def recipe_learn_ranks(sparse, lines, recipes, item_effects, item_links):
@@ -1097,6 +1128,54 @@ def build_crates(version, sparse, spell_effects, item_effects, item_links, mater
     return crates
 
 
+def build_writs(sparse, product_skill):
+    """The Handwerksverfügungen (craftsman's writs): items that start a quest and are named after the crafted item the
+    customer wants. product_skill: crafted item -> its recipe's profession. Returns (writ ID -> {name, item, n, tier,
+    quest}, tier -> sealed writ ID). The tier (2 Geselle, 3 Experte, 4 Fachmann) is not in the tables, but the writs
+    come in three blocks of IDs, one per tier, each sorted by profession (45, 60 and 45 in build 1.60.1.71309, as the
+    player guides count them): a new block starts where the first block's profession (Alchimie) comes round again. With
+    another number of blocks the tier is guessed from the recipe's yellow skill instead (page)."""
+    by_words, joined = {}, {}
+    for r in sparse:
+        if r["Display_lang"] and r.get("Bonding") not in ("1", "4"):
+            words = name_words(r["Display_lang"])
+            by_words.setdefault(len(words), []).append((words, int(r["ID"])))
+            joined.setdefault("".join(words).replace("-", ""), []).append(int(r["ID"]))
+
+    def item_for(name):          # crafted items first; "Gnomenuniversalfernbedienung" is "Gnomen-Universalfernbedienung"
+        words = name_words(name)
+        hits = joined.get("".join(words).replace("-", ""), []) + \
+            [i for w, i in by_words.get(len(words), []) if all(same_word(a, b) for a, b in zip(words, w))]
+        hits.sort(key=lambda i: (i not in product_skill, i))
+        return hits[0] if hits else 0
+
+    writs, sealed = {}, {}
+    for r in sparse:
+        name, item = r["Display_lang"] or "", int(r["ID"])
+        prefix = next((p for p in WRIT_PREFIXES if name.startswith(p)), None)
+        if prefix and int(r.get("StartQuestID") or 0):
+            wanted = name[len(prefix):].strip()
+            writs[item] = {"name": wanted, "item": WRIT_ALIASES.get(item) or item_for(wanted), "n": WRIT_COUNTS.get(item, 1),
+                           "tier": 0, "quest": int(r["StartQuestID"])}
+        elif name.lower().startswith("versiegelte verfügung des ") or (name.lower().startswith("sealed ") and name.lower().endswith("writ")):
+            tier = next((t for word, t in CRATE_TIERS if word in name.lower()), 0)
+            if tier:
+                sealed[tier] = item
+    blocks, first, last = 0, None, None
+    for item in sorted(writs):
+        skill = product_skill.get(writs[item]["item"])
+        if skill is not None:
+            if first is None:
+                first = skill
+            elif skill == first and last != first:
+                blocks += 1
+            last = skill
+        writs[item]["block"] = blocks
+    for w in writs.values():
+        w["tier"] = w.pop("block") + 2 if blocks == 2 else 0
+    return {str(i): w for i, w in writs.items()}, sealed
+
+
 class Recipes:
     """The recipe list, kept in data/recipe-cache.json and downloaded again only for a new game build."""
 
@@ -1164,7 +1243,8 @@ class Recipes:
                         recipes[spell] = {k: v for k, v in r.items() if k != "qty"}
                         recipes[spell]["reagents"] = reagents[spell]
             return {"version": cache.get("version"), "recipes": recipes, "info": cache.get("info") or {},
-                    "skills": cache.get("skills", {}), "crates": cache.get("crates") or {}, "pending": 1 if self.loading and not cache else 0}
+                    "skills": cache.get("skills", {}), "crates": cache.get("crates") or {},
+                    "writs": cache.get("writs") or {}, "sealed": cache.get("sealed") or {}, "pending": 1 if self.loading and not cache else 0}
 
     def save(self):
         os.makedirs(DATA, exist_ok=True)
@@ -1206,7 +1286,94 @@ class Recipes:
                 time.sleep(RECIPE_RETRY)
 
 
+class Market:
+    """TradeSkillMaster's prices for the chosen auction house, kept in data/tsm-prices.json as
+    {house, etag, fetched, updatedAt, items: {itemID: [marketValue, minBuyout, recent, historical]}} (copper)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.error = None
+        try:
+            with open(TSM_FILE, "r", encoding="utf-8") as f:
+                self.data = json.load(f)
+            if not isinstance(self.data.get("items"), dict):
+                self.data = {}
+        except (OSError, ValueError, AttributeError):
+            self.data = {}
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def state(self):
+        """For /mtime: which house the stored prices are of and how old they are."""
+        with self.lock:
+            d = self.data if self.data.get("house") == TSM_HOUSE else {}
+            return {"house": TSM_HOUSE, "updatedAt": d.get("updatedAt"), "fetched": d.get("fetched"),
+                    "count": len(d.get("items") or {}), "error": self.error}
+
+    def prices(self):
+        with self.lock:
+            d = self.data if TSM_HOUSE and self.data.get("house") == TSM_HOUSE else {}
+            return {"house": TSM_HOUSE, "updatedAt": d.get("updatedAt"), "items": d.get("items") or {}}
+
+    def update(self):
+        house = TSM_HOUSE
+        if not house:
+            return
+        region, kind = house.split("/")
+        headers = {"User-Agent": USER_AGENT}
+        with self.lock:
+            if self.data.get("house") == house and self.data.get("etag"):
+                headers["If-None-Match"] = self.data["etag"]       # "not modified" costs no download
+        request = urllib.request.Request("%s%s/realm/%s/items.csv" % (TSM_BASE, region, kind), headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                text = response.read().decode("utf-8-sig", errors="replace")
+                etag = response.headers.get("ETag") or ""
+        except urllib.error.HTTPError as e:
+            if e.code == 304:
+                with self.lock:
+                    self.data["checked"] = int(time.time())
+                return
+            raise
+        items, updated = {}, None
+        for row in csv.DictReader(io.StringIO(text)):
+            try:
+                values = [int(float(row.get(k) or 0)) for k in ("marketValue", "minBuyout", "recent", "historical")]
+            except ValueError:
+                continue
+            if (row.get("itemId") or "").isdigit() and any(values):
+                items[row["itemId"]] = values
+                updated = updated or row.get("updatedAt")
+        if len(items) < 100:
+            raise ValueError("only %d prices in the file" % len(items))
+        data = {"house": house, "etag": etag, "fetched": int(time.time()), "checked": int(time.time()),
+                "updatedAt": updated, "items": items}
+        os.makedirs(DATA, exist_ok=True)
+        temp = TSM_FILE + ".tmp"
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(temp, TSM_FILE)
+        with self.lock:
+            self.data = data
+
+    def work(self):
+        while True:
+            with self.lock:
+                fresh = self.data.get("house") == TSM_HOUSE and time.time() - self.data.get("checked", 0) < TSM_CHECK
+            if TSM_HOUSE and not fresh:
+                try:
+                    self.update()
+                    error = None
+                except Exception as e:      # no connection or a damaged file: keep the old copy, try again later
+                    error = "Market prices not updated: %s" % e
+                with self.lock:
+                    self.error = error
+            self.wake.wait(TSM_CHECK if TSM_HOUSE else 86400)
+            self.wake.clear()
+
+
 RECIPES = None
+MARKET = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1248,10 +1415,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, json.dumps({"mtime": os.path.getmtime(name) if name else 0, "notes": notes_mtime(),
                                        "addon": addon_state(), "addonDir": ADDON_DIR, "addonUpdated": updated,
                                        "addonBuild": addon_build(), "addonVersion": addon_version(), "twinks": TWINKS, "profOrder": prof_order(),
-                                       "recs": RECS_COUNT,
+                                       "recs": RECS_COUNT, "market": MARKET.state() if MARKET else None,
                                        "app": {"version": app_version(), "updatedFrom": UPDATED_FROM, "started": STARTED}}))
         elif path == "/settings":
             self.send(200, json.dumps(settings_state()))
+        elif path == "/market":
+            self.send(200, json.dumps(MARKET.prices() if MARKET else {"house": "", "items": {}}))
         elif path == "/reasons":
             self.send(200, json.dumps(REASONS, ensure_ascii=False))
         elif path == "/data":
@@ -1364,8 +1533,9 @@ def main():
         print("BagBoard is already running. Opening the page.")
         webbrowser.open(url)
         return
-    global RECIPES
+    global RECIPES, MARKET
     RECIPES = Recipes()
+    MARKET = Market()
     threading.Thread(target=watch_for_updates, daemon=True).start()
     threading.Thread(target=watch_game, daemon=True).start()
     updated = update_addon()

@@ -1029,6 +1029,35 @@ end
 -- Events
 ---------------------------------------------------------------------------
 
+-- Craftsman's writs (Handwerksverfügungen): who takes them and where. The client tables do not say, so the
+-- addon notes it while the customer shows the quest (progress or reward panel), for the whole account:
+-- DB.writCustomers[questID] = { npc, zone, subzone, map, x, y, at } (x and y in percent of the map).
+local WRIT_TITLES = { "^Handwerksverfügung: ", "^Craftsman's Writ: " }
+local function noteWritCustomer()
+  local questID = plain(GetQuestID and GetQuestID())
+  local title = plain(GetTitleText and GetTitleText())
+  if type(questID) ~= "number" or questID == 0 or type(title) ~= "string" then return end
+  local isWrit = false
+  for _, pattern in ipairs(WRIT_TITLES) do if title:find(pattern) then isWrit = true end end
+  if not isWrit then return end
+  local npc = plain(UnitName("npc"))
+  if type(npc) ~= "string" or npc == "" then return end
+  local entry = { npc = npc, zone = plain(GetZoneText and GetZoneText()), subzone = plain(GetSubZoneText and GetSubZoneText()), at = time() }
+  local map = C_Map and C_Map.GetBestMapForUnit and plain(C_Map.GetBestMapForUnit("player"))
+  if type(map) == "number" then
+    entry.map = map
+    local pos = C_Map.GetPlayerMapPosition and C_Map.GetPlayerMapPosition(map, "player")
+    local x, y
+    if pos and pos.GetXY then x, y = pos:GetXY() end
+    x, y = plain(x), plain(y)
+    if type(x) == "number" and type(y) == "number" then
+      entry.x, entry.y = math.floor(x * 1000 + 0.5) / 10, math.floor(y * 1000 + 0.5) / 10
+    end
+  end
+  DB.writCustomers = type(DB.writCustomers) == "table" and DB.writCustomers or {}
+  DB.writCustomers[questID] = entry
+end
+
 local handlers = {}
 
 function handlers.ADDON_LOADED(name)
@@ -1107,6 +1136,8 @@ function handlers.AUCTION_HOUSE_CLOSED() C_Timer.After(1, function() pcall(scanP
 function handlers.TRADE_SKILL_SHOW() requestRecipeScan() end
 function handlers.TRADE_SKILL_LIST_UPDATE() requestRecipeScan() end
 function handlers.NEW_RECIPE_LEARNED() requestRecipeScan() end
+function handlers.QUEST_PROGRESS() pcall(noteWritCustomer) end
+function handlers.QUEST_COMPLETE() pcall(noteWritCustomer) end
 
 for _, event in ipairs({
   "BAG_UPDATE_DELAYED", "PLAYERBANKSLOTS_CHANGED", "BANK_TABS_CHANGED", "QUEST_LOG_UPDATE",

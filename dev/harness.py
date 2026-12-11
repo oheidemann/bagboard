@@ -20,7 +20,7 @@ GameTooltip = setmetatable({}, { __index = function() return function() end end 
 function CreateFrame(kind, name)
   local f = { events = {}, scripts = {} }
   local known = { ADDON_LOADED=1, PLAYER_LOGIN=1, PLAYER_LOGOUT=1, BAG_UPDATE_DELAYED=1, BANKFRAME_OPENED=1, BANKFRAME_CLOSED=1,
-    MERCHANT_SHOW=1, MERCHANT_UPDATE=1, MERCHANT_CLOSED=1,
+    MERCHANT_SHOW=1, MERCHANT_UPDATE=1, MERCHANT_CLOSED=1, QUEST_PROGRESS=1, QUEST_COMPLETE=1,
     QUEST_LOG_UPDATE=1, TRADE_SKILL_SHOW=1, TRADE_SKILL_LIST_UPDATE=1, GET_ITEM_INFO_RECEIVED=1, PLAYER_MONEY=1, PLAYER_LEVEL_UP=1 }
   function f:RegisterEvent(e) if not known[e] then error("Attempt to register unknown event " .. e) end self.events[e] = true end
   function f:SetScript(n, fn) self.scripts[n] = fn end
@@ -357,6 +357,24 @@ SlashCmdList["BAGBOARD"]("")
 BagBoardNotes.applied = { [key] = time() }
 fire("PLAYER_LOGIN")
 expect("taken-over changes dropped at login", next(BagBoardDB.edits[key]) == nil)
+-- A writ's customer is noted at the hand-in, other quests are not.
+local realUnitName = UnitName
+function UnitName(unit) if unit == "npc" then return "Ziz Fizziks" end return realUnitName(unit) end
+function GetZoneText() return "Steinkrallengebirge" end
+function GetSubZoneText() return "Windschnittfelsen" end
+C_Map = C_Map or {}
+C_Map.GetBestMapForUnit = function() return 1442 end
+C_Map.GetPlayerMapPosition = function() return { GetXY = function() return 0.5873, 0.6249 end } end
+function GetQuestID() return 94209 end
+function GetTitleText() return "Handwerksverfügung: Elixier der geringen Beweglichkeit" end
+fire("QUEST_COMPLETE")
+local wc = BagBoardDB.writCustomers and BagBoardDB.writCustomers[94209]
+expect("writ customer noted", wc and wc.npc == "Ziz Fizziks" and wc.zone == "Steinkrallengebirge" and wc.x == 58.7 and wc.y == 62.5 and wc.map == 1442)
+function GetQuestID() return 123 end
+function GetTitleText() return "Die Tore Ahn'Qirajs" end
+fire("QUEST_PROGRESS")
+expect("other quests not noted", BagBoardDB.writCustomers[123] == nil)
+UnitName = realUnitName
 BagBoardDB.edits[key][2589] = { d = "toss", at = time() + 100 }     -- for the helper test: one change left in the saved file
 fire("PLAYER_LOGOUT")
 ''')

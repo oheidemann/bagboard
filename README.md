@@ -64,3 +64,7 @@ Then delete the BagBoard folder.
 The list of profession recipes comes from the game client's own tables as published by
 [wago.tools](https://wago.tools); each copy of BagBoard downloads it once per game build. Item tooltips and
 icons on the page come from Wowhead.
+
+Optionally, in Settings, BagBoard can fetch the prices of your auction house from TradeSkillMaster's public
+data and use them where Auctionator has no recent price. Pricing data from
+[TradeSkillMaster](https://tradeskillmaster.com).

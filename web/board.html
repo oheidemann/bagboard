@@ -241,6 +241,7 @@
   #crates td { vertical-align: top; }
   #crates a.name { color: inherit; }
   #crates-note a { color: var(--info); }
+  #crates-tabs { display: flex; gap: 6px; margin: 0 0 8px; }
   #recipes td.price { white-space: nowrap; }
 
   /* ---------- Settings dialog ---------- */
@@ -352,20 +353,23 @@
     <tbody id="craft-rows"></tbody>
   </table></div>
   <p id="craft-none" class="hint" hidden></p>
+  <p class="hint market-credit" hidden></p>
   <div id="craft-plan" class="scroll" hidden></div>
   <div class="actions"><button id="craft-back" hidden>Back to the list</button><button id="craft-close" class="primary">Close</button></div>
 </dialog>
 
 <dialog id="crates" class="wide" aria-labelledby="crates-title">
   <h2 id="crates-title">Crates: Merchant's Favor per gold</h2>
+  <div id="crates-tabs"><button type="button" class="chip" data-tab="crates" title="Abgefangene Kisten: filled and delivered for Merchant's Favor">Crates · Merchant's Favor</button><button type="button" class="chip" data-tab="writs" title="Handwerksverfügungen: the item they ask for, delivered for reputation">Writs · Reputation</button></div>
   <p class="hint" id="crates-sub"></p>
   <div class="tools">
-    <label class="check" title="Only crates in the bags or banks of any of your characters"><input type="checkbox" id="crates-have"> My crates</label>
-    <label class="check" title="As if bags and banks were empty: every crate and filling bought or made"><input type="checkbox" id="crates-nostock"> Ignore Stock</label>
+    <label class="check" id="crates-have-l"><input type="checkbox" id="crates-have"> <span>My crates</span></label>
+    <label class="check" id="crates-nostock-l"><input type="checkbox" id="crates-nostock"> Ignore Stock</label>
+    <label class="check" id="crates-legacy-l"><input type="checkbox" id="crates-legacy"> <span>Leistungsbonus</span></label>
     <select id="crates-steps" aria-label="Fillings made" title="Which recipes may make a filling (bars, cloth, parts) or what goes into it. What none may make is bought.">
       <option value="none">Fillings: bought, never made</option><option value="learned">Fillings: made where a recipe is known</option><option value="now">Fillings: made where known or learnable</option><option value="any">Fillings: made by any recipe of your professions</option></select>
   </div>
-  <div class="scroll"><table>
+  <div class="scroll"><table id="crates-table">
     <thead><tr><th data-xsort="name" tabindex="0">Crate</th>
       <th class="num" data-xsort="have" tabindex="0" title="In the bags and banks of your characters">Have</th>
       <th class="num" data-xsort="favor" tabindex="0" title="Merchant's Favor for one delivery">Favor</th>
@@ -375,8 +379,22 @@
       <th class="num" data-xsort="net" tabindex="0" title="Crate plus filling, minus the silver the delivery pays">Net cost</th>
       <th class="num" data-xsort="ratio" tabindex="0" title="Merchant's Favor per gold of net cost, and the net cost of one Merchant's Favor">Favor per gold</th></tr></thead>
     <tbody id="crates-rows"></tbody>
+  </table>
+  <table id="writs-table" class="hidden">
+    <thead><tr><th data-wsort="name" tabindex="0">Writ</th>
+      <th data-wsort="who" tabindex="0" title="Who takes the writ, and where. Each customer takes five writs of one tier, one per profession (the order of the writs in the game's tables). Noted by the addon when you hand one in.">Customer</th>
+      <th class="num" data-wsort="have" tabindex="0" title="Writs in the bags and banks of your characters">Have</th>
+      <th class="num" data-wsort="rep" tabindex="0" title="Reputation with Durotar Supply and Logistics (Horde) or the Azeroth Commerce Authority (Alliance) for one delivery">Rep</th>
+      <th class="num" data-wsort="writ" tabindex="0" title="Yours: what selling it would bring. Otherwise what buying it costs.">Writ</th>
+      <th>Asks for</th>
+      <th class="num" data-wsort="item" tabindex="0" title="Own items at what selling them would bring, the rest bought or made, whichever is cheaper">Item</th>
+      <th class="num" data-wsort="pouch" tabindex="0" title="The coin pouch a delivery pays, roughly (player guides)">Pouch</th>
+      <th class="num" data-wsort="net" tabindex="0" title="Writ plus item, minus the coin pouch">Net cost</th>
+      <th class="num" data-wsort="ratio" tabindex="0" title="Reputation per gold of net cost, and the net cost of one reputation point. Without a price for the writ: the yield before the writ (pouch minus item), what you can pay for the writ and break even.">Rep per gold</th></tr></thead>
+    <tbody id="writs-rows"></tbody>
   </table></div>
   <p class="hint" id="crates-note"></p>
+  <p class="hint market-credit" hidden></p>
   <div class="actions"><button id="crates-close" class="primary">Close</button></div>
 </dialog>
 
@@ -413,6 +431,11 @@
     <label for="set-saved">Addon data file (BagBoard.lua)</label>
     <input type="text" id="set-saved" spellcheck="false" autocomplete="off" placeholder="Automatic: the newest one in the WoW Forever folder">
     <p class="hint" id="set-saved-hint"></p>
+    <h3>Market prices</h3>
+    <label for="set-tsm">TradeSkillMaster prices of your auction house</label>
+    <select id="set-tsm"></select>
+    <p class="hint">Fills in where Auctionator has no price, or one older than a week: TSM's market value, marked ≈. The helper asks
+      TradeSkillMaster every hour whether the file changed (it changes every few hours). <a href="https://tradeskillmaster.com" target="_blank" rel="noopener">Pricing data from TradeSkillMaster</a>.</p>
   </div>
   <p id="set-error" class="hidden" role="alert"></p>
   <div class="actions">
@@ -804,6 +827,12 @@ function sources() {
   out.push(c.auctionator ? { label: "Auction prices", text: "Auctionator" }
     : c.auctionator === false ? { label: "Auction prices", text: "Auctionator not found", bad: true, hint: "Without the addon Auctionator the Auction column stays empty." }
     : { label: "Auction prices", text: "not scanned yet" });
+  if (SERVED && state.marketState) {
+    const m = state.marketState;
+    out.push(!m.house ? { label: "Market prices", text: "off", hint: "TradeSkillMaster's prices can fill the gaps Auctionator leaves: choose your auction house below." }
+      : m.count ? { label: "Market prices", text: "TradeSkillMaster, " + houseName(m.house) + ", " + m.count + " items, as of " + marketDate() + (m.error ? ". " + m.error : ""), bad: !!m.error, hint: m.error ? "The older prices stay in use; the helper tries again within the hour." : "" }
+      : { label: "Market prices", text: m.error || "downloading", bad: !!m.error, hint: m.error ? "The helper tries again within the hour." : "" });
+  }
   if (SERVED) {
     const i = state.recipeInfo;
     out.push(!i ? { label: "All recipes", text: "asking the helper…" }
@@ -829,6 +858,8 @@ async function openSettings(fromInstall) {
   $("set-game-hint").textContent = (s.gameDirFromEnv ? "Set by BAGBOARD_WOW_DIR for this run of the helper. " : "") + "The addon goes into " + s.addonDir +
     (s.addon === "installed" ? " (installed)." : s.addon === "missing" ? " (not installed yet)." : " (there is no Interface/AddOns in this folder).");
   $("set-saved").value = s.savedFile;
+  $("set-tsm").innerHTML = `<option value="">Off</option>` + (s.tsmHouses || []).map(h => `<option value="${esc(h)}">${esc(houseName(h))}</option>`).join("");
+  $("set-tsm").value = s.tsmHouse || "";
   $("set-saved-hint").textContent = (s.reading ? "Reading now: " + s.reading + ". " : "No data file found yet. ") +
     "The game writes it into its own folder, under WTF/Account/<account>/SavedVariables. Fill this in only to read a copy from somewhere else.";
   $("settings").showModal();
@@ -836,7 +867,7 @@ async function openSettings(fromInstall) {
 async function saveSettings() {
   try {
     const r = await fetch("/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ gameDir: $("set-game").value, savedFile: $("set-saved").value }) });
+      body: JSON.stringify({ gameDir: $("set-game").value, savedFile: $("set-saved").value, tsmHouse: $("set-tsm").value }) });
     const res = await r.json();
     if (!r.ok) throw new Error(res.error || "");
     $("settings").close();    // the close handler below makes the page ask the helper again
@@ -849,8 +880,18 @@ async function saveSettings() {
 }
 async function pollServer() {
   try {
-    const { mtime, notes, addon, addonDir, addonUpdated, addonBuild, addonVersion, app, twinks, profOrder, recs } = await (await fetch("/mtime")).json();
+    const { mtime, notes, addon, addonDir, addonUpdated, addonBuild, addonVersion, app, twinks, profOrder, recs, market } = await (await fetch("/mtime")).json();
     adoptTwinks(twinks, profOrder);
+    state.marketState = market || null;
+    const marketSeen = market ? market.house + "|" + (market.updatedAt || "") + "|" + market.count : "";
+    if (marketSeen !== state.marketSeen) {      // other prices from TradeSkillMaster: fetch them
+      try {
+        const m = await (await fetch("/market")).json();
+        state.market = m.house && Object.keys(m.items || {}).length ? m : null;
+        state.marketSeen = marketSeen;
+        if (state.db) { render(); if ($("crates").open) renderCrates(); if ($("craft").open) renderCraft(); }
+      } catch (e) {}
+    }
     if (recs !== state.recs) {      // the helper worked the recommendations out again: fetch why
       try { state.reasons = await (await fetch("/reasons")).json(); state.recs = recs; if (state.db) render(); } catch (e) {}
     }
@@ -1413,6 +1454,17 @@ function showRecipes(row, p, stepped) {
 const LEARN_SOON = 25;         // "learnable within +25"
 const AUCTION_CUT = 0.05;       // the auction house keeps 5% of the sale
 const CHAIN_DEPTH = 6;          // recipes in between, at most; a loop (transmutes back and forth) is cut off on the way
+const MARKET_STALE = 7;         // days: an Auctionator price older than this gives way to TradeSkillMaster's market value
+const MARKET_CREDIT = `<a href="https://tradeskillmaster.com" target="_blank" rel="noopener">Pricing data from TradeSkillMaster</a>`;
+function houseName(h) {
+  const [region, kind] = String(h).split("/"), [type, faction] = (kind || "").split("-");
+  return region.toUpperCase() + " " + (type === "normal" ? "PvE" : type === "pvp" ? "PvP" : type) + " " + (faction ? faction[0].toUpperCase() + faction.slice(1) : "");
+}
+function marketDate() {
+  const at = state.market && Date.parse(state.market.updatedAt || "");
+  return at ? new Date(at).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "?";
+}
+function marketTip() { return "≈ TradeSkillMaster's market value, " + houseName(state.market.house) + ", " + marketDate(); }
 function priceBook(key) {
   const me = state.db.chars[key] || {}, book = state.db.prices && state.db.prices[(me.realm ? me.realm + " " : "") + (me.faction || "")];
   return book && book.p ? book : null;
@@ -1430,7 +1482,7 @@ function loadBook() {
       (makers[r.makes] = makers[r.makes] || []).push(r);
       for (const [id] of r.reagents) (users[id] = users[id] || []).push(r);
     }
-    state.book = { version: b.version, recipes: b.recipes || {}, makers, users, info: b.info || {}, skills: b.skills || {}, crates: b.crates || {} };
+    state.book = { version: b.version, recipes: b.recipes || {}, makers, users, info: b.info || {}, skills: b.skills || {}, crates: b.crates || {}, writs: b.writs || {}, sealed: b.sealed || {} };
     return state.book;
   }).catch(() => null).finally(() => { bookLoading = null; });
   return bookLoading;
@@ -1495,15 +1547,22 @@ function craftContext(key, who, learned = {}, noStock = false) {
   };
   const usable = (r, final = false) => who === "all" || makersOf(r, final).length > 0;
   // Prices of one piece. Items of the characters also carry the price the bag scan got.
-  const carried = {};
-  for (const k of group) for (const [id, it] of Object.entries(state.db.chars[k].items || {})) if (it.auction && !it.bound) carried[id] = it.auction;
+  const carried = {}, carriedAge = {};
+  for (const k of group) for (const [id, it] of Object.entries(state.db.chars[k].items || {})) if (it.auction && !it.bound) { carried[id] = it.auction; carriedAge[id] = it.auctionAge || 0; }
   const bound = id => !!(info[id] && info[id][2]);
-  const auction = id => bound(id) ? 0 : (prices && prices.p[id]) || carried[id] || 0;
+  // Auctionator's price while it is fresh; otherwise TradeSkillMaster's market value of the house, if chosen in Settings.
+  const market = (state.market && state.market.items) || {};
+  const fromMarket = id => {
+    if (bound(id) || !(market[id] && market[id][0])) return false;
+    const a = prices && prices.p[id], age = a ? (prices.age && prices.age[id]) || 0 : carried[id] ? carriedAge[id] : null;
+    return age == null || age > MARKET_STALE;
+  };
+  const auction = id => bound(id) ? 0 : fromMarket(id) ? market[id][0] : (prices && prices.p[id]) || carried[id] || 0;
   const vendor = id => (prices && prices.v && prices.v[id]) || 0;
   const merchantPays = id => (info[id] && info[id][3]) || 0;
   const buyFrom = id => {            // the cheaper of the auction house and a merchant; null: no price known
     const a = auction(id), v = vendor(id);
-    return v && (!a || v <= a) ? { price: v, where: "merchant" } : a ? { price: a, where: "auction" } : null;
+    return v && (!a || v <= a) ? { price: v, where: "merchant" } : a ? { price: a, where: "auction", market: fromMarket(id) } : null;
   };
   const saleValue = id => Math.max(Math.floor(auction(id) * (1 - AUCTION_CUT)), merchantPays(id));   // what selling one brings
   const ownValue = id => {           // what using one of your own costs: what selling it would bring, at most what buying it costs
@@ -1530,7 +1589,7 @@ function craftContext(key, who, learned = {}, noStock = false) {
     }
     if (!changed) break;
   }
-  return { key, who, noStock, book, info, stock, group, chars, profName, whoMakes, makersOf, usable, bound, auction, vendor, merchantPays, buyFrom, saleValue, ownValue, cost, via };
+  return { key, who, noStock, book, info, stock, group, chars, profName, whoMakes, makersOf, usable, bound, auction, fromMarket, vendor, merchantPays, buyFrom, saleValue, ownValue, cost, via };
 }
 // One go of a recipe, planned against the shared stock: own materials first; what is missing is made, where one of
 // the characters can make it for less than buying it, otherwise bought. Each piece of stock is used once, from the
@@ -1576,7 +1635,7 @@ function craftPlan(r, ctx, goes = 1) {
         node.step = step;
       } else {
         node.bought = rest;
-        buys.push({ id, qty: rest, price: b ? b.price : null, where: b ? b.where : "", by: consumer, owner });
+        buys.push({ id, qty: rest, price: b ? b.price : null, where: b ? b.where : "", market: !!(b && b.market), by: consumer, owner });
         if (b) total += rest * b.price; else unknown++;
       }
     }
@@ -1590,7 +1649,7 @@ function craftPlan(r, ctx, goes = 1) {
   const n = r.n || 1, info = ctx.info[r.makes] || [], unit = ctx.auction(r.makes), pays = ctx.merchantPays(r.makes);
   const netUnit = Math.max(Math.floor(unit * (1 - AUCTION_CUT)), pays);
   const buyCost = buys.reduce((s, b) => s + (b.price || 0) * b.qty, 0);
-  return { r, n, maker, unit, price: unit * n, sell: pays * n, net: netUnit * n, toMerchant: !!netUnit && pays >= unit * (1 - AUCTION_CUT),
+  return { r, n, maker, unit, market: !!unit && ctx.fromMarket(r.makes), marketBuys: buys.some(b => b.market), price: unit * n, sell: pays * n, net: netUnit * n, toMerchant: !!netUnit && pays >= unit * (1 - AUCTION_CUT),
     bound: !!info[2], quality: info[1], mats, steps, buys, moves, buyCost, unknown, total, ownCost, fromStock,
     buyAll: buyAllUnknown ? null : buyAll, buyAllProfit: netUnit && !buyAllUnknown ? Math.round(netUnit * n - buyAll) : null,
     goes, profit: netUnit && !unknown ? Math.round(netUnit * n * goes - buyCost) : null,
@@ -1636,7 +1695,7 @@ function goesHtml(m) {
 function sellTip(m) {
   if (m.bound) return "Soulbound, merchant price";
   if (m.toMerchant) return "Merchant pays more than the auction house";
-  return money(m.price) + " at auction, minus 5%";
+  return money(m.price) + " at auction, minus 5%" + (m.market ? "\n" + marketTip() : "");
 }
 function stepsTip(m) {
   return m.steps.map(st => st.makes + " × " + itemName(st.id) + (st.who ? " (" + st.who.name + ")" : "")).join("\n");
@@ -1773,6 +1832,7 @@ function renderCraft() {
   const chained = all.filter(x => x.m.steps.length).length;
   $("craft-sub").textContent = (prices ? "Prices from Auctionator, as of " + ago(prices.at) + ". " : c.auctionator === false ? "Auctionator is not installed, so there are no auction prices. "
       : "No auction prices yet: in game, /bb sync (with Auctionator's prices from a scan of the auction house). ") +
+    (state.market ? "Where Auctionator has none or an old one: TradeSkillMaster's market value (≈). " : "") +
     (craft.noStock ? rows.length + " of " + all.length + " recipes, your materials ignored: every material bought" + (chained ? ", or made in between for " + chained + " of them." : ".")
       : rows.length + " of " + all.length + " recipes use something in the bags or bank of " + (groupNames.length > 1 ? groupNames.slice(0, -1).join(", ") + " and " + groupNames[groupNames.length - 1] + " (counted together: they can mail it to each other)" : groupNames[0]) +
       (chained ? ", " + chained + " of them through recipes in between." : "."));
@@ -1783,7 +1843,7 @@ function renderCraft() {
       <div class="sub">${esc(prof)} · <a class="recipelink" href="${WOWHEAD}spell=${r.id}" ${noTip}>${esc(r.name === name ? "recipe" : r.name)}</a> · <button type="button" class="linkish" data-plan="${r.id}" ${m.steps.length ? `title="${esc(stepsTip(m))}"` : ""}>plan${m.steps.length ? " (" + (m.steps.length + 1) + " steps)" : ""}</button></div>`;
     const each = m.n > 1 ? "@ " + money(Math.floor(m.net / m.n)) : "";
     const price = !m.net ? `<span class="sub" title="No auction or merchant price">no price</span>`
-      : `<span title="${esc(sellTip(m))}">${esc(money(m.net))}</span>` +
+      : `<span title="${esc(sellTip(m))}">${m.market && !m.toMerchant ? "≈ " : ""}${esc(money(m.net))}</span>` +
         ((m.bound || m.toMerchant || each) ? `<div class="sub">${esc([m.bound ? "soulbound" : "", m.bound || m.toMerchant ? "merchant" : "", each].filter(Boolean).join(", "))}</div>` : "");
     const buyAll = m.buyAll == null ? `<span class="sub" title="A material has no price">?</span>` : esc(money(m.buyAll) || "0c");
     const signed = (v, tip) => v == null ? `<span class="sub" title="A material has no price">?</span>` : `<span class="${v < 0 ? "loss" : "gain"}"${tip ? ` title="${esc(tip)}"` : ""}>${esc(signedMoney(v))}</span>`;
@@ -1882,7 +1942,7 @@ function planHtml({ r, m, prof }, ctx) {
     // Mail from other characters, per sender.
     const senders = [...new Set(sn.incoming.map(t => t.char))];
     for (const k of senders) lines.push(`Collect from the mailbox: ${items(sn.incoming.filter(t => t.char === k))} <span class="sub">from ${name(k)}</span>`);
-    for (const t of of("buy")) { const b = t.buy; lines.push(`Buy ${item(b.id, b.qty)}<span class="sub">${b.price ? esc(money(b.price * b.qty)) + (b.where === "merchant" ? " from a merchant" : " at the auction house") + (b.qty > 1 ? ", " + esc(money(b.price)) + " each" : "") : "no price known"}</span>`); }
+    for (const t of of("buy")) { const b = t.buy; lines.push(`Buy ${item(b.id, b.qty)}<span class="sub">${b.price ? esc(money(b.price * b.qty)) + (b.where === "merchant" ? " from a merchant" : b.market ? " at the auction house (≈ TradeSkillMaster)" : " at the auction house") + (b.qty > 1 ? ", " + esc(money(b.price)) + " each" : "") : "no price known"}</span>`); }
     for (const t of of("make")) {
       const st = t.step;
       lines.push(st ? `Make ${item(st.id, st.makes)}${from(st.mats)}<span class="sub">${esc(ctx.profName(st.r.skill))}${st.goes > 1 ? ", " + st.goes + " times" : ""}</span>`
@@ -1922,33 +1982,105 @@ const CRATE_FAVOR = { 1: [5, 10], 2: [10, 20], 3: [15, 30], 4: [20, 40] };
 const CRATE_FAVOR_GUESSED = { 4: true };
 const CRATE_COPPER_PER_FAVOR = 50;      // a delivery also pays 50c per Merchant's Favor
 const CRATE_TIER_NAMES = { 1: "Lehrling", 2: "Geselle", 3: "Experte", 4: "Fachmann" };
+// Writs (Handwerksverfügungen): reputation per delivery and the coin pouch, by tier, from player guides (Conquest Capped,
+// Dec 2026). The pouch is a range there (22–45s, 50–90s, about 75s); Fachmann counted at about its middle.
+// Experte as measured: five Desolace writs on 10 Dec 2026 (a level 38 character) paid 1g 75s to 2g 36s, 1g 98s 59c on
+// average, far above the guide (WRIT_POUCH_SEEN). Geselle as measured: five Shimmering Flats and six Alterac writs on
+// 11 Dec 2026 (the same character) paid 72s 81c to 97s 48c, 84s 90c on average. Whether the pouch grows with the character's level is
+// unknown.
+// Reputation: Experte as measured on the same five writs, 2,225 to 3,350 (Friendly 350), 225 each with no Diplomat
+// counted; the guide says 125. Geselle measured on 11 Dec 2026 at the Shimmering Flats: 175 each (the guide says 75).
+// Both are 100 above the guide; Fachmann is still the guide's 200, unmeasured, and probably 300 by that pattern.
+const WRIT_REP = { 2: 175, 3: 225, 4: 200 };
+const WRIT_POUCH = { 2: 8490, 3: 19859, 4: 7500 };
+const WRIT_POUCH_SEEN = {
+  2: "measured: 11 Geselle writs paid 72s 81c to 97s 48c (11 Dec 2026, level 38)",
+  3: "measured: 5 Experte writs paid 1g 75s to 2g 36s (10 Dec 2026, level 38)" };
+// Legacy talents, from the client tables: Leistungsbonus (spell 1225456) gives a 15% chance of 100% more Favor for a
+// crate, so on average 15% more; Diplomat (1225485) 10% more reputation. Ticked by hand: the scan does not read them.
+// Customers of the writs as a player guide lists them (Conquest Capped, "Best Journeyman Writs and Where to Turn Them
+// In" and "Expert and Artisan Writs: Customers Known So Far", Dec 2026, read off screenshots the player sent): writ item ID -> [NPC, zone, x, y, subzone]. The NPC
+// names are the guide's English ones; the German client may name some differently. A customer the addon noted at a
+// hand-in replaces these (see writCustomers()).
+const WRIT_GUIDE = {
+  // Geselle
+  264020: ["Alan Sneeks", "Alteracgebirge", 30.6, 61.0], 264029: ["Alan Sneeks", "Alteracgebirge", 30.6, 61.0],
+  264047: ["Alan Sneeks", "Alteracgebirge", 30.6, 61.0], 264038: ["Sos'mol", "Alteracgebirge", 38.4, 61.2],
+  264012: ["Muggol Breezebeard", "Arathihochland", 48.8, 55.8], 264021: ["Muggol Breezebeard", "Arathihochland", 48.8, 55.8],
+  264030: ["Alyce", "Arathihochland", 34.0, 23.2], 264039: ["Alyce", "Arathihochland", 34.0, 23.2], 264048: ["Alyce", "Arathihochland", 34.0, 23.2],
+  264013: ["Ash'alari", "Eschental", 60.2, 72.6], 264022: ["Cowardly Peon", "Eschental", 78.4, 68.8],
+  264049: ["Cowardly Peon", "Eschental", 78.4, 68.8], 264031: ["Grembly", "Eschental"], 264040: ["Murache", "Eschental"],
+  264014: ["Kzixx", "Dämmerwald", 81.8, 19.8], 264032: ["Kzixx", "Dämmerwald", 81.8, 19.8], 264041: ["Kzixx", "Dämmerwald", 81.8, 19.8],
+  264050: ["Kzixx", "Dämmerwald", 81.8, 19.8], 264023: ["Battered Trunk", "Dämmerwald"],
+  264015: ["Webbed Mudsnout Gnoll", "Vorgebirge des Hügellands", 62.2, 69.2], 264024: ["Gorgrash", "Vorgebirge des Hügellands", 80.0, 48.2],
+  264033: ["Gorgrash", "Vorgebirge des Hügellands", 80.0, 48.2], 264042: ["Kris Legace", "Vorgebirge des Hügellands"],
+  264051: ["Bath'rah the Windwatcher", "Alteracgebirge"],
+  264016: ["Ziz Fizziks", "Steinkrallengebirge", 59.0, 62.4], 264025: ["Ziz Fizziks", "Steinkrallengebirge", 59.0, 62.4],
+  264034: ["Ziz Fizziks", "Steinkrallengebirge", 59.0, 62.4], 264043: ["Ziz Fizziks", "Steinkrallengebirge", 59.0, 62.4],
+  264052: ["Ziz Fizziks", "Steinkrallengebirge", 59.0, 62.4],
+  264017: ["Short John Mithril", "Schlingendorntal", 29.6, 47.4], 264026: ["\"Sea Wolf\" MacKinley", "Schlingendorntal"],
+  264035: ["Scooty", "Schlingendorntal", 27.6, 77.4], 264044: ["Narkk", "Schlingendorntal"], 264053: ["Hekshi", "Schlingendorntal"],
+  264018: ["Rizzle Brassbolts", "Tausend Nadeln", null, null, "Die Schimmernde Ebene"],
+  264027: ["\"Plucky\" Johnson", "Tausend Nadeln", 79.6, 75.6, "Die Schimmernde Ebene"],
+  264036: ["Razzeric", "Tausend Nadeln", null, null, "Die Schimmernde Ebene"],
+  264045: ["Goblin Pit Boss", "Tausend Nadeln", null, null, "Die Schimmernde Ebene"],
+  264054: ["Magus Tirth", "Tausend Nadeln", null, null, "Die Schimmernde Ebene"],
+  264019: ["Kixxle", "Sumpfland", 50.2, 37.8], 264028: ["Kixxle", "Sumpfland", 50.2, 37.8], 264037: ["Kixxle", "Sumpfland", 50.2, 37.8],
+  264046: ["Kixxle", "Sumpfland", 50.2, 37.8], 264055: ["Kixxle", "Sumpfland", 50.2, 37.8],
+  // Experte (the guide gives no coordinates; null: the zone players report, no name).
+  264056: ["Lotwil Veriatus", "Ödland"], 264068: ["Furious Shadowforge Digger", "Ödland"], 264080: [null, "Ödland"], 264092: ["Garek", "Ödland"], 264104: ["Rigglefuzz", "Ödland"],
+  264057: ["Centaur Pariah", "Desolace"], 264069: ["Bibbly F'utzbuckle", "Desolace"], 264081: ["Bibbly F'utzbuckle", "Desolace"], 264093: ["Azore Aldamort", "Desolace"], 264105: ["Willow", "Desolace"],
+  264058: ["Mudcrush Durtfeet", "Düstermarschen"], 264070: ["Ugbert", "Düstermarschen"], 264082: ["The Ravenous", "Düstermarschen"], 264094: ["The Ravenous", "Düstermarschen"], 264106: ["Tabetha", "Düstermarschen"],
+  264059: ["Greta Mosshoof", "Teufelswald"], 264071: ["Taronn Redfeather", "Teufelswald"], 264083: ["Jessir Moonbow", "Teufelswald"], 264095: ["Ivy Leafrunner", "Teufelswald"], 264107: ["Eridan Bluewind", "Teufelswald"],
+  264060: ["Scout Raroul", "Feralas"], 264072: ["Scout Raroul", "Feralas"], 264084: ["Scout Raroul", "Feralas"], 264096: [null, "Feralas"], 264108: [null, "Teufelswald"],
+  264061: ["Dendrite Starblaze", "Mondlichtung"], 264073: ["Meliri", "Mondlichtung"], 264085: ["Narianna", "Mondlichtung"], 264097: ["Narianna", "Mondlichtung"], 264109: ["Mylentha Riverbend", "Mondlichtung"],
+  264062: ["Spek", "Flusslande"], 264074: ["Spek", "Flusslande"], 264086: ["Spek", "Flusslande"], 264098: ["Spek", "Flusslande"], 264110: ["Spek", "Flusslande"],
+  264063: ["Durganon", "Sengende Schlucht"], 264075: ["Master Smith Burninate", "Sengende Schlucht"], 264087: ["Durganon", "Sengende Schlucht"], 264099: ["Evonice Sootsmoker", "Sengende Schlucht"], 264111: ["Lookout Captain Lolo Longstriker", "Sengende Schlucht"],
+  264064: ["Mukomonji", "Sümpfe des Elends"], 264088: ["Bullets Bigblast", "Sümpfe des Elends"], 264100: ["Mukomonji", "Sümpfe des Elends"], 264112: ["Bullets Bigblast", "Sümpfe des Elends"],
+  264065: ["Alchemist Pestlezugg", "Tanaris"], 264077: ["Spigot Operator Luglunket", "Tanaris"], 264089: ["Jhordy Lapforge", "Tanaris"], 264101: ["Yeh'kinya", "Tanaris"], 264113: ["Vizzklick", "Tanaris"],
+  264066: ["Juo", "Hinterland"], 264090: ["Rhapsody Shindigger", "Hinterland"], 264102: ["Juo", "Hinterland"], 264114: ["Atal'ai Exile", "Hinterland"],
+  264067: ["Spark Nilminer", "Krater von Un'Goro"], 264079: ["Torwa Pathfinder", "Krater von Un'Goro"], 264103: ["Nergal", "Krater von Un'Goro"], 264115: ["Petra Grossen", "Krater von Un'Goro"],
+  // Fachmann (13 of 45 known, two more by zone only).
+  264116: ["Archmage Xylem", "Azshara"], 264117: ["Kum'isha the Collector", "Verwüstete Lande"], 264126: ["Kum'isha the Collector", "Verwüstete Lande"], 264153: ["Kum'isha the Collector", "Verwüstete Lande"],
+  264154: ["Gorzeeki Wildeyes", "Brennende Steppe"], 264119: ["Hastings", "Gebirgspass der Totenwinde"], 264146: ["Hastings", "Gebirgspass der Totenwinde"], 264155: ["Hastings", "Gebirgspass der Totenwinde"],
+  264128: [null, "Gebirgspass der Totenwinde"], 264120: ["Adon", "Östliche Pestländer"], 264147: ["Quartermaster Miranda Breechlock", "Östliche Pestländer"], 264140: ["Khur Hornstriker", "Silithus"],
+  264158: ["Hermit Ortell", "Silithus"], 264150: ["Fallen Adventurer", "Westliche Pestländer"], 264160: [null, "Winterquell"],
+};
+const LEGACY_FAVOR = 0.15, LEGACY_REP = 0.10;
 const CRATES_KEY = "bagboard-crates";
-const crates = Object.assign({ have: false, noStock: false, steps: "learned", sort: "ratio", dir: -1 },
+const crates = Object.assign({ tab: "crates", have: false, haveWrits: false, noStock: false, steps: "learned", bonus: false, diplomat: false,
+  sort: "ratio", dir: -1, wsort: "ratio", wdir: -1 },
   (() => { try { return JSON.parse(localStorage.getItem(CRATES_KEY)) || {}; } catch (e) { return {}; } })());
 function saveCrates() { try { localStorage.setItem(CRATES_KEY, JSON.stringify(crates)); } catch (e) {} }
 // One crate worked out: what it costs (yours at what selling it would bring), each package's cost (own pieces at what
 // selling them would bring, the rest bought or made, whichever is cheaper), the cheapest, and Merchant's Favor per gold.
-function crateRow(id, c, ctx) {
+// What n pieces of an item cost for a crate or a writ: own pieces at what selling them would bring, the rest bought
+// or made (as "Fillings: …" allows), whichever is cheaper. { item, n, have, own, more, cost (null: no price), how, r }.
+function packagePricer(ctx) {
   const make = crates.steps !== "none";
   const rest = item => {             // one more piece, not from stock: bought, or made where that is cheaper
     if (make && ctx.via[item] && ctx.cost[item] != null) return { unit: ctx.cost[item], how: "made", r: ctx.via[item] };
     const b = ctx.buyFrom(item);
-    return b ? { unit: b.price, how: b.where } : null;
+    return b ? { unit: b.price, how: b.where, market: b.market } : null;
   };
-  const priced = (item, n) => {
+  return (item, n) => {
     const have = ctx.stock.counts[item] || 0, own = Math.min(have, n), more = n - own, r = more ? rest(item) : null;
     const ownUnit = own ? Math.min(ctx.ownValue(item), r ? r.unit : Infinity) : 0;
-    return { item, n, have, own, more, cost: more && !r ? null : own * ownUnit + (more ? more * r.unit : 0), how: r && r.how, r: r && r.r };
+    return { item, n, have, own, more, cost: more && !r ? null : own * ownUnit + (more ? more * r.unit : 0), how: r && r.how, r: r && r.r, market: !!(r && r.market) };
   };
+}
+function crateRow(id, c, ctx) {
+  const priced = packagePricer(ctx);
   const options = c.options.map(([item, n, text]) => item ? Object.assign(priced(String(item), n), { text }) : { item: null, n, text, cost: null });
   const best = options.filter(o => o.cost != null).sort((a, b) => a.cost - b.cost)[0] || null;
   const holders = ctx.noStock ? [] : crateHolders(id), have = holders.reduce((n, h) => n + h.n, 0);
-  const crate = have ? { cost: ctx.ownValue(id), mine: true } : (b => b ? { cost: b.price, where: b.where } : null)(ctx.buyFrom(id));
-  const favor = CRATE_FAVOR[c.tier] ? CRATE_FAVOR[c.tier][c.quality >= 2 ? 1 : 0] : null;
-  const net = favor && best && crate ? crate.cost + best.cost - favor * CRATE_COPPER_PER_FAVOR : null;
+  const crate = have ? { cost: ctx.ownValue(id), mine: true } : (b => b ? { cost: b.price, where: b.where, market: b.market } : null)(ctx.buyFrom(id));
+  const base = CRATE_FAVOR[c.tier] ? CRATE_FAVOR[c.tier][c.quality >= 2 ? 1 : 0] : null;
+  const favor = base && base * (crates.bonus ? 1 + LEGACY_FAVOR : 1), silver = base * CRATE_COPPER_PER_FAVOR;    // the silver is not doubled
+  const net = favor && best && crate ? crate.cost + best.cost - silver : null;
   const perGold = n => n <= 0 ? Infinity : favor / (n / 10000);
   // Without a price for the crate: the filling alone, as for a crate you loot (shown apart, sorted after the rest).
-  const fillNet = favor && best && !crate ? best.cost - favor * CRATE_COPPER_PER_FAVOR : null;
+  const fillNet = favor && best && !crate ? best.cost - silver : null;
   return { id, c, have, holders, crate, favor, options, best, net, ratio: net == null ? null : perGold(net), fillNet, fillRatio: fillNet == null ? null : perGold(fillNet) };
 }
 // Crates can be traded, so every character's count, whatever its realm or faction: [{ name, n, bank }].
@@ -2001,62 +2133,139 @@ function crateCell(row, data) {
   const text = d.per == null ? "?" : d.per ? crateSilver(d.per) : "free";
   return `<td class="prof cratecol"><button type="button" class="use profcell crateuse${d.best ? " best" : ""}${d.fillOnly || d.per == null ? " indirect" : ""}" data-crates="1" title="${esc("Silver per Merchant's Favor\n" + d.lines.join("\n"))}">${esc(text)}</button></td>`;
 }
+// Who takes each writ. Within a tier the writs come sorted by profession, five runs of equal length, and the n-th writ
+// of each run goes to the same region (all nine Geselle groups match the guide, Dec 2026), not always to the same NPC
+// (Tausend Nadeln has five). Per writ: the customer the addon noted at its hand-in (BagBoardDB.writCustomers[questID]),
+// else the guide's (WRIT_GUIDE). The region is the zone most of the group's known customers stand in. Returns
+// { writID: { key, slot, per, mates: [writID], who, region } }, who: { npc, zone, subzone, x, y, seen, guide } or null.
+function writCustomers(book) {
+  const out = {}, noted = (state.db && state.db.writCustomers) || {};
+  for (const t of [2, 3, 4]) {
+    const ids = Object.keys(book.writs).filter(id => book.writs[id].tier === t).sort((a, b) => a - b);
+    if (!ids.length || ids.length % 5) continue;
+    const per = ids.length / 5;
+    ids.forEach((id, i) => {
+      const key = t + ":" + (i % per), mates = ids.filter((_, j) => j % per === i % per);
+      const seen = noted[book.writs[id].quest], g = WRIT_GUIDE[id];
+      const who = seen && (seen.npc || seen.zone) ? Object.assign({ seen: true }, seen)
+        : g ? { npc: g[0], zone: g[1], x: g[2] ?? null, y: g[3] ?? null, subzone: g[4] || "", guide: true } : null;
+      out[id] = { key, slot: i % per, per, mates, who };
+    });
+  }
+  for (const x of Object.values(out)) {
+    const n = {};
+    for (const id of x.mates) { const z = out[id].who && out[id].who.zone; if (z) n[z] = (n[z] || 0) + 1; }
+    x.region = Object.keys(n).sort((a, b) => n[b] - n[a])[0] || "";
+  }
+  return out;
+}
+function whereText(w) {
+  return [w.subzone && w.subzone !== w.zone ? w.subzone : "", w.zone].filter(Boolean).join(", ") + (w.x != null ? " " + Number(w.x).toFixed(1) + ", " + Number(w.y).toFixed(1) : "");
+}
+// One writ worked out: its tier (from the tables, otherwise guessed from the recipe's yellow skill), the reputation,
+// the writ (yours at what selling it would bring), the item it asks for, the pouch, and reputation per gold.
+function writRow(id, w, ctx, priced) {
+  const recipe = w.item ? ((state.book.makers[w.item] || [])[0] || null) : null;
+  const tier = w.tier || (recipe ? (recipe.yellow < 175 ? 2 : recipe.yellow < 245 ? 3 : 4) : 0);
+  const base = WRIT_REP[tier] || null, rep = base && base * (crates.diplomat ? 1 + LEGACY_REP : 1);
+  const holders = ctx.noStock ? [] : crateHolders(id), have = holders.reduce((n, h) => n + h.n, 0);
+  const writ = have ? { cost: ctx.ownValue(id), mine: true } : (b => b ? { cost: b.price, where: b.where, market: b.market } : null)(ctx.buyFrom(id));
+  const o = w.item ? priced(String(w.item), w.n || 1) : null, pouch = WRIT_POUCH[tier] || 0;
+  const ok = rep && o && o.cost != null;
+  const net = ok && writ ? writ.cost + o.cost - pouch : null, itemNet = ok && !writ ? o.cost - pouch : null;
+  const perGold = n => n <= 0 ? Infinity : rep / (n / 10000);
+  return { id, w, tier, guessed: !w.tier && !!tier, recipe, rep, have, holders, writ, o, pouch, net, ratio: net == null ? null : perGold(net),
+    itemNet, yield: itemNet == null ? null : -itemNet };
+}
+function holdersTip(x) {
+  return x.have ? ` title="${esc(x.holders.map(h => h.name + ": " + h.n + (h.bank ? " (" + (h.bank === h.n ? "bank" : h.bank + " in the bank") + ")" : "")).join("\n"))}"` : "";
+}
 function crateFillTip(x) {
   return x.options.map(o => (o === x.best ? "► " : "   ") + o.n + " × " + (o.item ? itemName(o.item) : o.text) + ": " +
     (!o.item ? "item not found" : o.cost == null ? "no price" : money(o.cost) || "0c") + (o.have ? " (have " + o.have + ")" : "")).join("\n");
+}
+function marketMoney(p) {     // a price to pay, marked when it is TradeSkillMaster's
+  return p.market ? `<span title="${esc(marketTip())}">≈ ${esc(money(p.cost) || "0c")}</span>` : esc(money(p.cost) || "0c");
 }
 function crateHowHtml(o, ctx) {
   const words = [];
   if (o.own) words.push(o.own >= o.n ? "from stock" : o.own + " from stock");
   if (o.more) {
     const maker = o.how === "made" && o.r ? (ctx.makersOf(o.r)[0] || null) : null;
-    words.push(o.how === "made" ? "made" + (maker ? " by " + maker.name : "") : o.how === "merchant" ? "from a merchant" : "bought");
+    words.push(o.how === "made" ? "made" + (maker ? " by " + maker.name : "") : o.how === "merchant" ? "from a merchant" : o.market ? "bought ≈" : "bought");
   }
-  return `<div class="sub">${esc(words.join(", "))}</div>`;
+  return `<div class="sub"${o.market && o.how !== "made" ? ` title="${esc(marketTip())}"` : ""}>${esc(words.join(", "))}</div>`;
 }
+// The dialog has two lists: crates (Merchant's Favor) and writs (reputation, same faction). Tools are shared.
 function renderCrates() {
   if (!state.db || !state.db.chars[state.charKey]) return;
-  const key = state.charKey, prices = priceBook(key), c = state.db.chars[key];
-  $("crates-have").checked = crates.have;
+  const key = state.charKey, writs = crates.tab === "writs";
+  document.querySelectorAll("#crates-tabs [data-tab]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.tab === (writs ? "writs" : "crates"))));
+  $("crates-title").textContent = writs ? "Writs: reputation per gold" : "Crates: Merchant's Favor per gold";
+  $("crates-have").checked = writs ? crates.haveWrits : crates.have;
+  $("crates-have-l").querySelector("span").textContent = writs ? "My writs" : "My crates";
+  $("crates-have-l").title = "Only " + (writs ? "writs" : "crates") + " in the bags or banks of any of your characters";
   $("crates-nostock").checked = crates.noStock;
+  $("crates-nostock-l").title = "As if bags and banks were empty: every " + (writs ? "writ and item" : "crate and filling") + " bought or made";
   $("crates-have").disabled = crates.noStock;
-  $("crates-have").parentElement.classList.toggle("off", crates.noStock);
+  $("crates-have-l").classList.toggle("off", crates.noStock);
+  $("crates-legacy").checked = writs ? crates.diplomat : crates.bonus;
+  $("crates-legacy-l").querySelector("span").textContent = writs ? "Diplomat" : "Leistungsbonus";
+  $("crates-legacy-l").title = writs ? "Legacy talent Diplomat: 10% more reputation" : "Legacy talent Leistungsbonus: a 15% chance of 100% more Merchant's Favor per crate, counted as 15% more on average";
   $("crates-steps").value = crates.steps;
-  const note = `Payouts from player guides (<a href="https://foreverchanges.pro/merchants-favor" target="_blank" rel="noopener">ForeverChanges</a>,
-    <a href="https://conquestcapped.com/guides/wow-forever/wow-forever-merchants-favor/" target="_blank" rel="noopener">Conquest Capped</a>), white / green crate:
-    Lehrling 5 / 10, Geselle 10 / 20, Experte 15 / 30 Merchant's Favor, plus ${CRATE_COPPER_PER_FAVOR}c per point. Fachmann 20 / 40 is a guess.
-    Not counted: the 50 extra for the first delivery, and the Legacy perk that sometimes doubles a payout.`;
-  $("crates-note").innerHTML = note;
-  const book = state.book;
-  if (!book || !Object.keys(book.crates || {}).length) {
-    $("crates-sub").textContent = book ? "The helper's recipe list has no crates yet: it reads them with the next recipe list (restart the helper after an update)." : "The recipe list is not loaded yet.";
-    $("crates-rows").innerHTML = "";
+  for (const o of $("crates-steps").options) o.textContent = (writs ? "Items: " : "Fillings: ") + o.textContent.replace(/^\w+: /, "");
+  $("crates-table").classList.toggle("hidden", writs);
+  $("writs-table").classList.toggle("hidden", !writs);
+  const book = state.book, what = writs ? "writs" : "crates";
+  if (!book || !Object.keys(book[what] || {}).length) {
+    $("crates-sub").textContent = book ? "The helper's recipe list has no " + what + " yet: it reads them with the next recipe list (restart the helper after an update)." : "The recipe list is not loaded yet.";
+    $("crates-rows").innerHTML = $("writs-rows").innerHTML = $("crates-note").innerHTML = "";
     return;
   }
-  const group = mailGroup(key), names = group.map(k => state.db.chars[k].name || k);
   const ctx = craftContext(key, "any", { final: "any", steps: crates.steps === "none" ? "learned" : crates.steps }, crates.noStock);
+  if (writs) renderWrits(ctx); else renderCrateRows(ctx);
+  try { if (window.$WowheadPower && window.$WowheadPower.refreshLinks) window.$WowheadPower.refreshLinks(); } catch (e) {}
+}
+// Who the costs are worked out for, and how old the prices are: the subtitle's start, for both lists.
+function cratesSubStart(ctx) {
+  const prices = priceBook(ctx.key), c = state.db.chars[ctx.key];
+  return prices ? "Prices from Auctionator, as of " + ago(prices.at) + ". " : c.auctionator === false ? "Auctionator is not installed, so there are no auction prices. "
+    : "No auction prices yet: in game, /bb sync (with Auctionator's prices from a scan of the auction house). ";
+}
+function groupNames(ctx) {
+  const names = mailGroup(ctx.key).map(k => state.db.chars[k].name || k);
+  return names.length > 1 ? names.slice(0, -1).join(", ") + " and " + names[names.length - 1] : names[0];
+}
+function renderCrateRows(ctx) {
+  const book = state.book;
+  $("crates-note").innerHTML = `Payouts from player guides (<a href="https://foreverchanges.pro/merchants-favor" target="_blank" rel="noopener">ForeverChanges</a>,
+    <a href="https://conquestcapped.com/guides/wow-forever/wow-forever-merchants-favor/" target="_blank" rel="noopener">Conquest Capped</a>), white / green crate:
+    Lehrling 5 / 10, Geselle 10 / 20, Experte 15 / 30 Merchant's Favor, plus ${CRATE_COPPER_PER_FAVOR}c per point. Fachmann 20 / 40 is a guess.
+    Crates pay no reputation. ${crates.bonus ? "Leistungsbonus counted: 15% more Favor on average, the silver unchanged." : "Leistungsbonus (Legacy talent: 15% chance of double Favor) not counted."}
+    Not counted: the 50 extra for the first delivery.`;
   let rows = Object.entries(book.crates).map(([id, cr]) => crateRow(id, cr, ctx));
   if (crates.have && !crates.noStock) rows = rows.filter(x => x.have > 0);
   const value = { name: x => x.c.name.toLowerCase(), have: x => x.have, favor: x => x.favor, crate: x => x.crate ? x.crate.cost : null,
     fill: x => x.best ? x.best.cost : null, net: x => x.net, ratio: x => x.ratio }[crates.sort] || (x => x.ratio);
-  const fallback = (a, b) => (b.ratio || 0) - (a.ratio || 0) || (b.fillRatio || 0) - (a.fillRatio || 0);
+  const fallback = (a, b) => (b.ratio || 0) - (a.ratio || 0) || (b.fillRatio || 0) - (a.fillRatio || 0) ||       // "free": the bigger gain first
+    (a.net ?? a.fillNet ?? 0) - (b.net ?? b.fillNet ?? 0);
   rows.sort((a, b) => {
     const va = value(a), vb = value(b);
     if (va == null || vb == null) return (va == null) - (vb == null) || fallback(a, b);
     return (va < vb ? -1 : va > vb ? 1 : 0) * crates.dir || fallback(a, b);
   });
   document.querySelectorAll("#crates th[data-xsort]").forEach(th => th.setAttribute("aria-sort", th.dataset.xsort === crates.sort ? (crates.dir > 0 ? "ascending" : "descending") : "none"));
-  $("crates-sub").textContent = (prices ? "Prices from Auctionator, as of " + ago(prices.at) + ". " : c.auctionator === false ? "Auctionator is not installed, so there are no auction prices. "
-      : "No auction prices yet: in game, /bb sync (with Auctionator's prices from a scan of the auction house). ") +
-    "Each crate with its cheapest package" + (crates.noStock ? ", everything bought." : ", using the stock of " + (names.length > 1 ? names.slice(0, -1).join(", ") + " and " + names[names.length - 1] : names[0]) + " for the fillings, and the crates of all your characters.") +
+  $("crates-sub").textContent = cratesSubStart(ctx) +
+    "Each crate with its cheapest package" + (crates.noStock ? ", everything bought." : ", using the stock of " + groupNames(ctx) + " for the fillings, and the crates of all your characters.") +
     " Hover a filling for all packages.";
   const tip = `target="_blank" rel="noopener" data-wh-rename-link="false"`;
   const shortName = n => n.replace(/^[^:]+:\s*/, "");
   $("crates-rows").innerHTML = rows.map(x => {
     const q = x.c.quality != null ? "q" + x.c.quality : "";
     const crateCell = `<a class="name ${q}" href="${WOWHEAD}item=${x.id}" ${tip}>${esc(shortName(x.c.name))}</a><div class="sub">${esc(CRATE_TIER_NAMES[x.c.tier] || "tier unknown")} · ${x.c.quality >= 2 ? "green" : "white"}</div>`;
-    const favor = x.favor == null ? `<span class="sub" title="Tier unknown">?</span>` : CRATE_FAVOR_GUESSED[x.c.tier] ? `<span title="Not confirmed: guessed from the other tiers">${x.favor}?</span>` : String(x.favor);
-    const crate = !x.crate ? `<span class="sub" title="No auction price for the crate">?</span>` : x.crate.mine ? `<span title="Yours: what selling it would bring">${esc(money(x.crate.cost) || "0c")}</span><div class="sub">yours</div>` : esc(money(x.crate.cost) || "0c");
+    const f = x.favor == null ? "" : String(Math.round(x.favor * 10) / 10);
+    const favor = x.favor == null ? `<span class="sub" title="Tier unknown">?</span>` : CRATE_FAVOR_GUESSED[x.c.tier] ? `<span title="Not confirmed: guessed from the other tiers">${f}?</span>` : f;
+    const crate = !x.crate ? `<span class="sub" title="No auction price for the crate">?</span>` : x.crate.mine ? `<span title="Yours: what selling it would bring">${esc(money(x.crate.cost) || "0c")}</span><div class="sub">yours</div>` : marketMoney(x.crate);
     const b = x.best;
     const fill = b ? `<span title="${esc(crateFillTip(x))}">${b.n} × <a class="name" href="${WOWHEAD}item=${b.item}" ${tip}>${esc(itemName(b.item))}</a></span>${crateHowHtml(b, ctx)}`
       : `<span class="sub" title="${esc(crateFillTip(x))}">no package has a price</span>`;
@@ -2064,10 +2273,64 @@ function renderCrates() {
       : x.ratio == null ? `<span class="sub" title="${esc(!b ? "No package has a price" : "Tier unknown")}">?</span>`
       : x.ratio === Infinity ? `<span class="gain" title="The delivery's silver pays more than crate and filling cost">free</span>`
       : `<b>${Math.round(x.ratio)}</b><div class="sub">${esc(money(x.net / x.favor))} each</div>`;
-    return `<tr><td>${crateCell}</td><td class="num"${x.have ? ` title="${esc(x.holders.map(h => h.name + ": " + h.n + (h.bank ? " (" + (h.bank === h.n ? "bank" : h.bank + " in the bank") + ")" : "")).join("\n"))}"` : ""}>${x.have || ""}</td><td class="num">${favor}</td><td class="num">${crate}</td><td>${fill}</td>
+    return `<tr><td>${crateCell}</td><td class="num"${holdersTip(x)}>${x.have || ""}</td><td class="num">${favor}</td><td class="num">${crate}</td><td>${fill}</td>
       <td class="num">${b ? esc(money(b.cost) || "0c") : ""}</td><td class="num">${x.net != null ? `<span class="${x.net <= 0 ? "gain" : ""}">${esc(signedMoney(x.net))}</span>` : x.fillNet != null ? `<span class="sub" title="Filling minus the delivery's silver, without the crate">${esc(signedMoney(x.fillNet))}</span>` : ""}</td><td class="num">${ratio}</td></tr>`;
   }).join("") || `<tr><td colspan="8" class="none">No crate matches these filters.</td></tr>`;
-  try { if (window.$WowheadPower && window.$WowheadPower.refreshLinks) window.$WowheadPower.refreshLinks(); } catch (e) {}
+}
+function renderWrits(ctx) {
+  const book = state.book, priced = packagePricer(ctx);
+  const customers = writCustomers(book);
+  let rows = Object.entries(book.writs).map(([id, w]) => Object.assign(writRow(id, w, ctx, priced), { cust: customers[id] || null }));
+  if (crates.haveWrits && !crates.noStock) rows = rows.filter(x => x.have > 0);
+  const whoKey = x => !x.cust ? null : (x.cust.region ? "0" + x.cust.region : "1") + "|" + x.cust.key + "|" +
+    (x.cust.who ? (x.cust.who.zone || "") + "|" + (x.cust.who.npc || "") : "~");
+  const value = { name: x => x.w.name.toLowerCase(), who: whoKey, have: x => x.have, rep: x => x.rep, writ: x => x.writ ? x.writ.cost : null,
+    item: x => x.o ? x.o.cost : null, pouch: x => x.pouch, net: x => x.net, ratio: x => x.ratio }[crates.wsort] || (x => x.ratio);
+  const fallback = (a, b) => (b.ratio || 0) - (a.ratio || 0) || (a.yield == null) - (b.yield == null) ||
+    (a.net ?? a.itemNet ?? 0) - (b.net ?? b.itemNet ?? 0);
+  rows.sort((a, b) => {
+    const va = value(a), vb = value(b);
+    if (va == null || vb == null) return (va == null) - (vb == null) || fallback(a, b);
+    return (va < vb ? -1 : va > vb ? 1 : 0) * crates.wdir || fallback(a, b);
+  });
+  document.querySelectorAll("#crates th[data-wsort]").forEach(th => th.setAttribute("aria-sort", th.dataset.wsort === crates.wsort ? (crates.wdir > 0 ? "ascending" : "descending") : "none"));
+  $("crates-sub").textContent = cratesSubStart(ctx) +
+    "Each writ with the item it asks for" + (crates.noStock ? ", everything bought." : ", using the stock of " + groupNames(ctx) + " for the items, and the writs of all your characters.") +
+    " Each writ can be handed in once a day.";
+  const sealed = [2, 3, 4].map(t => { const id = (book.sealed || {})[t], b = id && ctx.buyFrom(String(id));
+    return CRATE_TIER_NAMES[t] + " " + (b ? money(b.price) : "no price"); }).join(", ");
+  $("crates-note").innerHTML = `The tier comes from the order of the writs in the game's tables. Reputation and coin pouch from a player guide
+    (<a href="https://conquestcapped.com/guides/wow-forever/wow-forever-craftsmans-writs/" target="_blank" rel="noopener">Conquest Capped</a>):
+    Geselle 175 and Experte 225 (both measured; the guide says 75 and 125), Fachmann 200 (the guide's, unmeasured) reputation with Durotar Supply and Logistics (Horde) or the Azeroth Commerce Authority (Alliance);
+    pouch about 75s for Fachmann (player guides); Geselle ${money(WRIT_POUCH[2])} and Experte ${money(WRIT_POUCH[3])}, as 11 and 5
+    writs paid on 11 and 10 Dec 2026 (the guides say 22–45s and 50–90s).
+    ${crates.diplomat ? "Diplomat counted: 10% more reputation." : "Diplomat (Legacy talent: 10% more reputation) not counted."}
+    Hand it in to the customer the writ names, with the item in your bags; the addon notes who and where (shown after a /reload). Sealed writs at auction: ${esc(sealed)}.`;
+  const tip = `target="_blank" rel="noopener" data-wh-rename-link="false"`;
+  $("writs-rows").innerHTML = rows.map(x => {
+    const prof = x.recipe ? (book.skills[x.recipe.skill] || SKILL_NAMES[x.recipe.skill] || "") : "";
+    const nameCell = `<a class="name q3" href="${WOWHEAD}item=${x.id}" ${tip}>${esc(x.w.name)}</a><div class="sub">${esc(CRATE_TIER_NAMES[x.tier] || "tier unknown")}${x.guessed ? " (guessed)" : ""}${prof ? " · " + esc(prof) : ""}</div>`;
+    const rep = x.rep == null ? `<span class="sub">?</span>` : String(Math.round(x.rep * 10) / 10);
+    const writ = !x.writ ? `<span class="sub" title="No auction price for the writ">?</span>` : x.writ.mine ? `<span title="Yours: what selling it would bring">${esc(money(x.writ.cost) || "0c")}</span><div class="sub">yours</div>` : marketMoney(x.writ);
+    const o = x.o;
+    const item = !o ? `<span class="sub">${esc(x.w.name)}: item not found</span>`
+      : `${o.n > 1 ? o.n + " × " : ""}<a class="name" href="${WOWHEAD}item=${o.item}" ${tip}>${esc(itemName(o.item))}</a>${o.cost == null ? `<div class="sub">no price</div>` : crateHowHtml(o, ctx)}`;
+    const ratio = x.yield != null ? `<span class="${x.yield > 0 ? "gain" : ""}" title="No auction price for the writ. Pouch minus item: up to this much for the writ and the delivery pays for itself; above it, every gold more buys ${esc(String(Math.round(x.rep)))} reputation.">${esc(signedMoney(x.yield))}</span><div class="sub">yield before the writ</div>`
+      : x.ratio == null ? `<span class="sub">?</span>`
+      : x.ratio === Infinity ? `<span class="gain" title="The coin pouch pays more than writ and item cost">free</span>`
+      : `<b>${Math.round(x.ratio)}</b><div class="sub">${esc(money(x.net / x.rep))} each</div>`;
+    const c = x.cust, w = c && c.who;
+    const mates = c ? c.mates.filter(id => id !== x.id).map(id => book.writs[id].name +
+      (customers[id].who && customers[id].who.npc ? " · " + customers[id].who.npc : "")).join("\n") : "";
+    const tierName = c ? CRATE_TIER_NAMES[x.tier] + " group " + (c.slot + 1) + " of " + c.per + (c.region ? ", " + c.region : "") : "";
+    const from = !w ? "" : w.seen ? "Noted by the addon at a hand-in. " : "From a player guide (Conquest Capped), English names; the addon replaces it at the first hand-in. ";
+    const cust = !c ? `<span class="sub">?</span>`
+      : `<span title="${esc(from + tierName + ". Same group:\n" + mates)}">${w ? (w.npc ? esc(w.npc) : `<span class="sub">name unknown</span>`) + `<div class="sub">${esc(whereText(w))}</div>`
+        : `<span class="sub">not met yet</span><div class="sub">${esc(c.region ? "probably " + c.region : tierName)}</div>`}</span>`;
+    return `<tr><td>${nameCell}</td><td>${cust}</td><td class="num"${holdersTip(x)}>${x.have || ""}</td><td class="num">${rep}</td><td class="num">${writ}</td><td>${item}</td>
+      <td class="num">${o && o.cost != null ? esc(money(o.cost) || "0c") : ""}</td><td class="num"><span class="sub" title="${esc(WRIT_POUCH_SEEN[x.tier] ? "As " + WRIT_POUCH_SEEN[x.tier] : "Roughly: player guides")}">~${esc(money(x.pouch))}</span></td>
+      <td class="num">${x.net != null ? `<span class="${x.net <= 0 ? "gain" : ""}">${esc(signedMoney(x.net))}</span>` : x.itemNet != null ? `<span class="sub" title="No auction price for the writ">?</span>` : ""}</td><td class="num">${ratio}</td></tr>`;
+  }).join("") || `<tr><td colspan="10" class="none">No writ matches these filters.</td></tr>`;
 }
 async function openCrates() {
   if (!state.db) return;
@@ -2235,6 +2498,10 @@ function twinkSelect(id, it, nt) {
 }
 function render() {
   assignLegacy();
+  document.querySelectorAll(".market-credit").forEach(el => {     // TSM's terms: credit wherever its prices are shown
+    el.hidden = !state.market;
+    el.innerHTML = state.market ? "Prices marked ≈: market value of " + esc(houseName(state.market.house)) + " as of " + esc(marketDate()) + ". " + MARKET_CREDIT + "." : "";
+  });
   const active = document.activeElement;
   if (active && active.matches && active.matches("td input[type=text]")) { state.renderPending = true; return; }
   state.renderPending = false;
@@ -2284,7 +2551,7 @@ function render() {
     const english = (info.skillsEn || {})[col.id], label = col.name + (english && english !== col.name ? " / " + english : "");
     const icon = PROF_ICONS[col.id], short = esc(col.name.slice(0, 3));
     return `<th class="prof" data-sort="prof:${col.id}" tabindex="0" title="${esc(label)}: skill until which recipes with this item give skill-ups. Click to sort." aria-label="${esc(label)}">${icon ? `<img src="https://wow.zamimg.com/images/wow/icons/medium/${icon}.jpg" alt="${short}" onerror="this.replaceWith(this.alt)">` : short}</th>`;
-  }).join("") + (crateData ? `<th class="prof cratecol" data-sort="crates" tabindex="0" title="Silver per Merchant's Favor when this item fills a crate, crate included. Bold: the crate's cheapest filling. Click a value for the Crates view." aria-label="Crates"><img src="https://wow.zamimg.com/images/wow/icons/medium/inv_crate_02.jpg" alt="Kiste" onerror="this.replaceWith(this.alt)"></th>` : ""));
+  }).join("") + (crateData ? `<th class="prof cratecol" data-sort="crates" tabindex="0" title="Silver per Merchant's Favor when this item fills a crate, crate included. Bold: the crate's cheapest filling. Click a value for the Crates view.${state.market ? " Prices where Auctionator has none: Pricing data from TradeSkillMaster." : ""}" aria-label="Crates"><img src="https://wow.zamimg.com/images/wow/icons/medium/inv_crate_02.jpg" alt="Kiste" onerror="this.replaceWith(this.alt)"></th>` : ""));
   $("rows").innerHTML = rows.map(row => {
     const it = row.it, nt = note(row.id);
     const many = row.inBags + row.inBank > 1 && it.sell;
@@ -2492,7 +2759,15 @@ $("craft-open").onclick = () => openCraft();
 $("crates-open").onclick = () => openCrates();
 $("crates-close").onclick = () => closeSheet();
 $("crates-steps").onchange = e => { crates.steps = e.target.value; saveCrates(); renderCrates(); };
-for (const [id, field] of [["crates-have", "have"], ["crates-nostock", "noStock"]]) $(id).onchange = e => { crates[field] = e.target.checked; saveCrates(); renderCrates(); };
+$("crates-have").onchange = e => { crates[crates.tab === "writs" ? "haveWrits" : "have"] = e.target.checked; saveCrates(); renderCrates(); };
+$("crates-nostock").onchange = e => { crates.noStock = e.target.checked; saveCrates(); renderCrates(); };
+$("crates-legacy").onchange = e => { crates[crates.tab === "writs" ? "diplomat" : "bonus"] = e.target.checked; saveCrates(); renderCrates(); if (crates.tab !== "writs") render(); };    // the board's crates column counts the bonus too
+document.querySelectorAll("#crates-tabs [data-tab]").forEach(b => b.onclick = () => { crates.tab = b.dataset.tab; saveCrates(); renderCrates(); $("crates").querySelector(".scroll").scrollTop = 0; });
+document.querySelectorAll("#crates th[data-wsort]").forEach(th => {
+  const go = () => { if (crates.wsort === th.dataset.wsort) crates.wdir = -crates.wdir; else { crates.wsort = th.dataset.wsort; crates.wdir = th.dataset.wsort === "name" || th.dataset.wsort === "who" ? 1 : -1; } saveCrates(); renderCrates(); };
+  th.onclick = go;
+  th.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } };
+});
 document.querySelectorAll("#crates th[data-xsort]").forEach(th => {
   const go = () => { if (crates.sort === th.dataset.xsort) crates.dir = -crates.dir; else { crates.sort = th.dataset.xsort; crates.dir = th.dataset.xsort === "name" ? 1 : -1; } saveCrates(); renderCrates(); };
   th.onclick = go;
