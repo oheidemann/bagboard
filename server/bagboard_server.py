@@ -51,7 +51,7 @@ TWINKS = {}         # per profession (skill line ID) the characters its material
 PROF_ORDER = []     # professions (skill line IDs), the one that wins an item first
 MAX_NOTES_BYTES = 2_000_000
 NOTES_LOCK = threading.Lock()       # one notes change at a time
-NOTE_FIELDS = ("d", "r", "t", "a")  # decision, remark, twink to send to, automatic
+NOTE_FIELDS = ("d", "r", "t", "a", "n")  # decision, the player's remark, twink to send to, automatic, the rules' note
 # "a" is "auto" on a decision the page set by its rules (it may replace or remove that one again) and "off" on an
 # item whose recommendation the player cleared (no rule sets one again). Anything else was decided by the player.
 DECISIONS = ("keep", "forever", "auction", "toss", "twink")
@@ -67,7 +67,7 @@ RECIPE_LOCALE = "deDE"              # language of the recipe and profession name
 RECIPE_ENGLISH = "enUS"             # the English names are kept as well ("en", "skillsEn")
 RECIPE_CACHE = os.path.join(DATA, "recipe-cache.json")
 RECIPE_CHECK = 7 * 86400            # ask once a week whether there is a newer game build
-RECIPE_FORMAT = 8                   # raise this when the cache file's layout changes, to build it again
+RECIPE_FORMAT = 9                   # raise this when the cache file's layout changes, to build it again
 RECIPE_RETRY = 3600                 # after a failed download
 USER_AGENT = "BagBoard-helper"
 # Abgefangene Kisten (waylaid crates): the tier is only in the name; the payout per tier is on the page.
@@ -396,6 +396,8 @@ def write_lua(notes):
                 fields.append("d = " + lua_string(note["d"]))
             if note.get("r"):
                 fields.append("r = " + lua_string(note["r"]))
+            if note.get("n"):
+                fields.append("n = " + lua_string(note["n"]))
             if note.get("t") and note.get("d") == "twink":
                 fields.append("t = " + lua_string(note["t"]))
             if fields:
@@ -661,7 +663,8 @@ def merge_notes(changes):
                     note.pop(field, None)
             if note.get("a") == "auto" and not note.get("d"):
                 note.pop("a")
-            if note.get("d") or note.get("r") or note.get("a"):
+            note.pop("ra", None)    # the automatic remark of version 1.6 and before, now "n"
+            if note.get("d") or note.get("r") or note.get("a") or note.get("n"):
                 bucket[item] = note
             else:
                 bucket.pop(item, None)
@@ -701,6 +704,18 @@ def notes_mtime():
 # that still give skill-ups. Uses one step on do not count: whoever gets the item needs the profession of the
 # step in between, and that one has a direct use.
 OWN_USE_CLASSES = (0, 1, 2, 4)      # consumable, container, weapon, armour
+COOKING, FISHING = 185, 356         # skill lines
+# Food for the characters while they level: per spec the stats it wants, weighted (strength gives two attack power,
+# agility about as much for hunters and rogues). The trees in the client's order. With no talent points read, the
+# class's levelling specs stand in (DEFAULT_SPECS). A character that fishes also gets fishing food.
+MELEE, AGILE, CASTER, HEALER, TANK = ({"ap": 1, "str": 2}, {"ap": 1, "agi": 2}, {"spell": 1}, {"heal": 1}, {"sta": 1})
+SPEC_FOOD = {"WARRIOR": (MELEE, MELEE, TANK), "PALADIN": (HEALER, TANK, MELEE), "HUNTER": (AGILE, AGILE, AGILE),
+             "ROGUE": (AGILE, AGILE, AGILE), "PRIEST": (HEALER, HEALER, CASTER), "SHAMAN": (CASTER, MELEE, HEALER),
+             "MAGE": (CASTER, CASTER, CASTER), "WARLOCK": (CASTER, CASTER, CASTER),
+             "DRUID": (CASTER, {"ap": 1, "agi": 2, "str": 2}, HEALER)}
+DEFAULT_SPECS = {"WARRIOR": (0,), "PALADIN": (2,), "HUNTER": (0,), "ROGUE": (0,), "PRIEST": (2,), "SHAMAN": (0, 1),
+                 "MAGE": (0,), "WARLOCK": (0,), "DRUID": (0, 1)}
+FOOD_LEVEL_LIMIT = 55       # dishes from this level on are not planned (the player sells them)
 # The tables do not say at which skill a recipe is learned, only where it turns yellow. Recipes are learned some
 # 5 to 35 points before that, so one whose yellow is more than this above a character's skill is out of reach.
 REC_REACH = 50
@@ -847,9 +862,197 @@ def recommend(chars, me, item, it, cache, order):
         "gives" if best["useful"] == 1 else "give", COLOUR_WORDS[best["colour"]],
         ", profession not learned yet" if best["rank"] is None else " at skill %d" % best["rank"])
     if best["key"] == me:
-        return {"d": "keep", "t": "", "why": gain + " to this character" + also}
-    return {"d": "twink", "t": best["key"],
+        return {"d": "keep", "t": "", "skill": best["name"], "why": gain + " to this character" + also}
+    return {"d": "twink", "t": best["key"], "skill": best["name"],
             "why": gain + " to " + name_of(best["key"]) + (", the character set for it" if best["set"] else "") + also}
+
+
+def char_skill(c, name):
+    skills = c.get("skills")
+    for sk in (skills.values() if isinstance(skills, dict) else []):
+        if isinstance(sk, dict) and sk.get("name") == name:
+            return sk.get("rank") or 0
+    return None
+
+
+def food_wants(c, cache):
+    """The stat weights a character's food is chosen by: one per spec (both specs count), plus fishing for a fisher."""
+    specs = SPEC_FOOD.get(c.get("classFile"))
+    wants, trees = [], []
+    talents = c.get("talents")
+    groups = talents.get("specs") if isinstance(talents, dict) else None
+    for spec in (groups.values() if isinstance(groups, dict) else []):
+        points = spec.get("points") if isinstance(spec, dict) else None
+        points = list(points.values()) if isinstance(points, dict) else points
+        if isinstance(points, list) and points and max(points) > 0:
+            trees.append(points.index(max(points)))
+    if specs:
+        for tree in trees or DEFAULT_SPECS.get(c.get("classFile"), ()):
+            if tree < len(specs) and specs[tree] not in wants:
+                wants.append(specs[tree])
+    if (char_skill(c, (cache.get("skills") or {}).get(str(FISHING))) or 0) > 0:
+        wants.append({"fishing": 1})
+    return wants
+
+
+def food_plan(chars, cache, db):
+    """Which food each character eats while levelling, and so which carried items are kept for it.
+
+    Per character above level 1 (level 1 ones are banking characters) and per spec: the best dish it can eat at its
+    level, the best one of those at hand while that is not, and the best dish of the next level bracket (the lowest
+    level at which a better one comes). Returns
+    ({(character, item id): {"remark", "dish", "now", "next", "material"}}, cook, food items): the food items are
+    every dish and every material used only for cooking food, which go to Auction or Toss once nobody needs them."""
+    food, items, info = cache.get("food") or {}, cache.get("items") or {}, cache.get("info") or {}
+    if not food:
+        return {}, None, set()
+    cooks = [k for k in TWINKS.get(str(COOKING), []) if k in chars]
+    cook_name = (cache.get("skills") or {}).get(str(COOKING))
+    if not cooks:
+        cooks = sorted((k for k in chars if char_skill(chars[k], cook_name) is not None),
+                       key=lambda k: -(char_skill(chars[k], cook_name) or 0))
+    cook = cooks[0] if cooks else None
+    learned = set()
+    if cook:
+        book = (chars[cook].get("recipes") or {}).get(cook_name) or {}
+        rows = book.get("list") if isinstance(book, dict) else None
+        for r in (rows.values() if isinstance(rows, dict) else []):
+            if isinstance(r, dict) and r.get("learned"):
+                learned.add(r.get("id"))
+    stock = {}
+    for c in chars.values():
+        for part in ("bags", "bank"):
+            counts = c.get(part)
+            for item, n in (counts.items() if isinstance(counts, dict) else []):
+                stock[str(item)] = stock.get(str(item), 0) + (n if isinstance(n, int) else 0)
+    merchant = set()        # what merchants sell (spices, milk, water): never kept
+    for prices in (db.get("prices") or {}).values() if isinstance(db.get("prices"), dict) else []:
+        vendor = prices.get("v") if isinstance(prices, dict) else None
+        merchant |= {str(i) for i in (vendor.keys() if isinstance(vendor, dict) else [])}
+    dishes = {}             # product -> its cooking recipe
+    for recipes in items.values():
+        for r in recipes:
+            made = str(r.get("makes") or "")
+            if r.get("skill") == COOKING and made in food and 0 < food[made]["lvl"] < FOOD_LEVEL_LIMIT \
+                    and made not in dishes:
+                dishes[made] = r
+    reagents = cache.get("reagents") or {}
+
+    def materials(dish):
+        return [str(i) for i, _ in reagents.get(str(dishes[dish]["id"]), []) if str(i) not in merchant]
+
+    def available(dish):
+        mats = materials(dish)
+        return bool(stock.get(dish)) or (dishes[dish]["id"] in learned and bool(mats) and all(stock.get(m) for m in mats))
+
+    def rank(dish, want):
+        score = sum(w * food[dish]["stats"].get(k, 0) for k, w in want.items())
+        at_hand = all(stock.get(m) for m in materials(dish))
+        return (score, at_hand, dishes[dish]["id"] in learned, -(dishes[dish].get("learn") or 0))
+
+    planned = {}            # dish -> {"now": [character], "next": [(character, levels to go)]}
+    for key, c in chars.items():
+        level = c.get("level") or 0
+        if level <= 1:
+            continue
+        for want in food_wants(c, cache):
+            scored = [(rank(d, want), d) for d in dishes]
+            scored = [(r, d) for r, d in scored if r[0] > 0]
+            now = max(((r, d) for r, d in scored if food[d]["lvl"] <= level), default=None)
+            best = now[0][0] if now else 0
+            # Until the best dish is at hand, the best one that is (or that the cook can make from what is at
+            # hand) stays too: food is only sold when something better is in the bags or banks.
+            ready = max(((r, d) for r, d in scored if food[d]["lvl"] <= level and available(d)), default=None)
+            if ready and now and ready[1] != now[1]:
+                entry = planned.setdefault(ready[1], {"now": [], "next": []})
+                if key not in entry["now"]:
+                    entry["now"].append(key)
+            later = [(r, d) for r, d in scored if food[d]["lvl"] > level and r[0] > best]
+            if now:
+                entry = planned.setdefault(now[1], {"now": [], "next": []})
+                if key not in entry["now"]:
+                    entry["now"].append(key)
+            if later:
+                first = min(food[d]["lvl"] for _, d in later)
+                dish = max((r, d) for r, d in later if food[d]["lvl"] == first)[1]
+                entry = planned.setdefault(dish, {"now": [], "next": []})
+                if key not in [k for k, _ in entry["next"]]:
+                    entry["next"].append((key, first - level))
+
+    def name_of(key):
+        return chars[key].get("name") or key
+
+    wanted = {}             # item -> [(dish, is it a material)]
+    for dish, entry in planned.items():
+        wanted.setdefault(dish, []).append((dish, False))
+        for m in materials(dish):
+            wanted.setdefault(m, []).append((dish, True))
+    plan = {}
+    for key, c in chars.items():
+        carried = set()
+        for part in ("bags", "bank"):
+            counts = c.get(part)
+            carried |= {str(i) for i in (counts.keys() if isinstance(counts, dict) else [])}
+        for item in carried & set(wanted):
+            texts = []
+            for dish, _ in wanted[item]:
+                entry = planned[dish]
+                who = [name_of(k) for k in entry["now"]] + ["%s (in %d lvl)" % (name_of(k), n) for k, n in entry["next"]]
+                texts.append("%s: %s" % (", ".join(who), (info.get(dish) or [dishes[dish]["name"]])[0]))
+            dish, material = wanted[item][0]
+            plan[(key, item)] = {"remark": "; ".join(texts), "dish": dish, "material": material,
+                                 "now": planned[dish]["now"], "next": [k for k, _ in planned[dish]["next"]]}
+    edible = set(food)
+    for item, recipes in items.items():
+        if item not in merchant and recipes and all(r.get("skill") == COOKING for r in recipes) \
+                and any(str(r.get("makes") or "") in food for r in recipes):
+            edible.add(item)
+    return plan, cook, edible
+
+
+# Food nobody needs any more is sold: at the auction house when it brings clearly more there than at a merchant
+# (after the cut, at least this many copper and this share more), otherwise to a merchant.
+SELL_MARGIN = (10, 0.2)
+AUCTION_CUT = 0.05      # the auction house keeps 5% (as on the page)
+MARKET_STALE = 7        # days after which an Auctionator price gives way to TradeSkillMaster's (as on the page)
+
+
+def sale_decision(item, it, db):
+    """Auction or Toss for an item to be sold: the auction price (Auctionator's when at most MARKET_STALE days old,
+    otherwise TradeSkillMaster's market value) against what a merchant pays."""
+    auction, age = it.get("auction"), it.get("auctionAge")
+    for prices in (db.get("prices") or {}).values() if isinstance(db.get("prices"), dict) else []:
+        if isinstance(prices, dict) and isinstance(prices.get("p"), dict) and prices["p"].get(int(item)):
+            auction, age = prices["p"][int(item)], (prices.get("age") or {}).get(int(item))
+    if not isinstance(auction, (int, float)) or (isinstance(age, (int, float)) and age > MARKET_STALE):
+        market = (MARKET.prices()["items"].get(item) if MARKET else None) or []
+        auction = market[0] if market and isinstance(market[0], (int, float)) and market[0] > 0 else auction
+    merchant = it.get("sell") if isinstance(it.get("sell"), (int, float)) and not it.get("hasNoValue") else 0
+    if isinstance(auction, (int, float)) and auction > 0:
+        net = auction * (1 - AUCTION_CUT)
+        if net >= merchant + max(SELL_MARGIN[0], merchant * SELL_MARGIN[1]):
+            return "auction"
+    return "toss" if merchant > 0 else None
+
+
+def food_decision(key, item, it, plan, cook, chars, edible, db):
+    """Keep or Twink for an item of the food plan: materials go to the cook, a dish to the one who eats it.
+    Food that no character needs goes to Auction or Toss."""
+    entry = plan.get((key, item))
+    if not entry:
+        if item not in edible:
+            return None
+        sale = sale_decision(item, it, db)
+        return {"d": sale, "t": "", "why": "food that no character needs: better food is at hand"} if sale else None
+    why = "food: " + entry["remark"]
+    if entry["material"]:
+        if not cook or cook == key:
+            return {"d": "keep", "t": "", "why": why}
+        return {"d": "twink", "t": cook, "why": why + "; %s cooks" % (chars[cook].get("name") or cook)}
+    eaters = entry["now"]       # food is sent once it can be eaten, not before
+    if key in eaters or not eaters:
+        return {"d": "keep", "t": "", "why": why}
+    return {"d": "twink", "t": eaters[0], "why": why}
 
 
 def apply_recommendations():
@@ -869,11 +1072,29 @@ def apply_recommendations():
         if seen() == RECS_SEEN:
             return False
         order, reasons = prof_order(), {}
+        plan, cook, edible = food_plan(chars, cache, db)
 
         def work(notes):
             changes = []
             for key, c in chars.items():
                 items, bucket = c.get("items"), notes["chars"].get(key) or {}
+                recs = {}       # what the rules say for each carried item, also where the player decided
+                for item, it in (items.items() if isinstance(items, dict) else []):
+                    if isinstance(item, int) and isinstance(it, dict):
+                        rec = recommend(chars, key, str(item), it, cache, order)
+                        if not rec and not it.get("bound"):
+                            rec = food_decision(key, str(item), it, plan, cook, chars, edible, db)
+                        recs[str(item)] = rec
+                # The rules' note ("n", the player's remark "r" is never touched): "Skill <profession>" for
+                # skill-ups, and the food plan.
+                for item in set(recs) | set(bucket):
+                    note = bucket.get(item) if isinstance(bucket.get(item), dict) else {}
+                    parts = ["Skill " + recs[item]["skill"]] if (recs.get(item) or {}).get("skill") else []
+                    if (key, item) in plan:
+                        parts.append(plan[(key, item)]["remark"])
+                    want = "; ".join(parts)
+                    if (note.get("n") or "") != want:
+                        changes.append({"char": key, "id": item, "n": want})
                 for item, it in (items.items() if isinstance(items, dict) else []):
                     if not (isinstance(item, int) and isinstance(it, dict)):
                         continue
@@ -881,7 +1102,7 @@ def apply_recommendations():
                     note = note if isinstance(note, dict) else {}
                     if note.get("a") == "off" or (note.get("d") and note.get("a") != "auto"):
                         continue        # the player's own
-                    rec = recommend(chars, key, item, it, cache, order)
+                    rec = recs.get(item)
                     d, t = (rec["d"], rec.get("t", "")) if rec else ("", "")
                     if rec:
                         reasons.setdefault(key, {})[item] = rec["why"]
@@ -1012,6 +1233,11 @@ def build_recipes(version):
         if spell in makes:
             product_skill.setdefault(makes[spell], line)
     writs, sealed = build_writs(sparse, product_skill)
+    try:
+        food = build_food(sparse, spell_effects, item_effects, item_links, set(makes.values())) if item_effects else {}
+    except (ValueError, KeyError) as e:
+        print("No food buffs: %s" % e)
+        food = {}
     priced |= {int(w) for w in writs} | {w["item"] for w in writs.values() if w["item"]} | set(sealed.values())
     info = {str(r["ID"]): [r["Display_lang"], int(r.get("OverallQualityID") or 0), 1 if r.get("Bonding") in ("1", "4") else 0,
                            int(r.get("SellPrice") or 0)]
@@ -1039,7 +1265,7 @@ def build_recipes(version):
     return {"format": RECIPE_FORMAT, "made": made, "version": version, "product": WAGO_PRODUCT, "locale": RECIPE_LOCALE, "source": WAGO,
             "fetched": now, "checked": now, "recipes": len(seen), "skills": skills, "skillsEn": skills_en, "items": items,
             "needs": needs, "reagents": recipe_reagents, "info": info, "crates": crates,
-            "writs": writs, "sealed": {str(t): i for t, i in sealed.items()}}
+            "writs": writs, "sealed": {str(t): i for t, i in sealed.items()}, "food": food}
 
 
 def recipe_learn_ranks(sparse, lines, recipes, item_effects, item_links):
@@ -1174,6 +1400,54 @@ def build_writs(sparse, product_skill):
     for w in writs.values():
         w["tier"] = w.pop("block") + 2 if blocks == 2 else 0
     return {str(i): w for i, w in writs.items()}, sealed
+
+
+# The buff of a "Satt" (well fed) aura, by aura type of the client tables: 99 attack power (124, ranged attack power,
+# comes with it and is left out), 13 spell damage (school mask 126: every magic school), 135 healing, 29 a primary
+# stat (misc value 0 to 4), 30 a skill (misc value 356: fishing), 290 critical strike chance, 22 armour.
+FOOD_AURAS = {"99": "ap", "135": "heal", "290": "crit"}
+FOOD_STATS = ("str", "agi", "sta", "int", "spi")
+
+
+def build_food(sparse, spell_effects, item_effects, item_links, products):
+    """What eating a made item gives: item ID -> {"lvl": level needed, "stats": {"ap"|"spell"|"heal"|"str"|...: value}}.
+    A food's use spell has a periodic trigger (aura 227) whose amount is the buff's size and whose triggered spell is
+    the "Satt" aura that names the stat. Feasts (an object to sit at) have no such trigger and are left out."""
+    effects = {}
+    for r in spell_effects:
+        effects.setdefault(r["SpellID"], []).append(r)
+    spell_of = {r["ID"]: r["SpellID"] for r in item_effects}
+    level = {int(r["ID"]): int(r.get("RequiredLevel") or 0) for r in sparse if int(r["ID"]) in products}
+    food = {}
+    for link in item_links:
+        item = int(link["ItemID"] or 0)
+        if item not in products:
+            continue
+        for e in effects.get(spell_of.get(link["ItemEffectID"]), []):
+            if e["EffectAura"] != "227" or e["EffectTriggerSpell"] in ("", "0"):
+                continue
+            size = int(float(e["EffectBasePointsF"] or 0))
+            stats = {}
+            for buff in effects.get(e["EffectTriggerSpell"], []):
+                aura, misc = buff["EffectAura"], int(buff["EffectMiscValue_0"] or 0)
+                own = int(float(buff["EffectBasePointsF"] or 0))
+                value = own if own > 1 else size
+                if aura in FOOD_AURAS:
+                    key = FOOD_AURAS[aura]
+                elif aura == "13" and misc & 126 == 126:
+                    key = "spell"
+                elif aura == "29" and 0 <= misc < len(FOOD_STATS):
+                    key = FOOD_STATS[misc]
+                elif aura == "30" and misc == FISHING:
+                    key = "fishing"
+                elif aura == "22":
+                    key = "armor"
+                else:
+                    continue
+                stats[key] = max(stats.get(key, 0), value)
+            if stats:
+                food[str(item)] = {"lvl": level.get(item, 0), "stats": stats}
+    return food
 
 
 class Recipes:

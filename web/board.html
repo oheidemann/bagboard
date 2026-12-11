@@ -172,6 +172,17 @@
   .decide.auto button[data-dec=keep][aria-pressed=true] { color: var(--good); }
   .decide.auto button[data-dec=twink][aria-pressed=true] { color: var(--info); }
 
+  /* ---------- Notes column ---------- */
+  td.notes { white-space: nowrap; }
+  td.notes svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; display: block; }
+  .rulenote { display: inline-flex; width: 26px; height: 30px; align-items: center; justify-content: center; color: var(--muted); vertical-align: middle; cursor: help; }
+  .rulenote.none { cursor: default; }
+  button.remark { width: 32px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); vertical-align: middle; }
+  button.remark:hover { color: var(--text); }
+  button.remark.has { color: var(--gold); }
+  button.remark.has svg { fill: currentColor; fill-opacity: .25; }
+  .rulestext { color: var(--muted); }
+
   /* ---------- Dialogs ---------- */
   dialog { width: 600px; max-width: calc(100vw - 40px); background: var(--panel); color: var(--text); border: 1px solid var(--gold);
     border-radius: 10px; padding: 20px 24px; }
@@ -410,6 +421,18 @@
   <div class="actions"><button id="quests-close" class="primary" autofocus>Close</button></div>
 </dialog>
 
+<dialog id="remark" aria-labelledby="remark-title">
+  <h2 id="remark-title"></h2>
+  <div id="remark-rules-box"><h3>Helper's note</h3><p id="remark-rules" class="rulestext"></p></div>
+  <label for="remark-text">Your remark</label>
+  <input type="text" id="remark-text" placeholder="Shown in the game's tooltip">
+  <div class="actions">
+    <button id="remark-clear">Clear</button>
+    <button id="remark-cancel">Cancel</button>
+    <button id="remark-save" class="primary">Save</button>
+  </div>
+</dialog>
+
 <dialog id="twinks" class="wide" aria-labelledby="twinks-title">
   <h2 id="twinks-title">Priority</h2>
   <p id="twinks-intro">When two professions can use the same item, the one higher in this list gets it. Per profession, choose the character its materials go to; with several, the first one counts and the others follow in order.</p>
@@ -500,7 +523,7 @@
           <th data-sort="auction" class="num" tabindex="0" title="Lowest price Auctionator saw at the auction house, for all you have. Open the auction house and scan with Auctionator to refresh it.">Auction</th>
           <th data-sort="quest" class="questcol icon" tabindex="0" title="Quests that need the item: the level of the quest in your log, otherwise of the highest open quest. Click a number for the list." aria-label="Quests"><svg class="questmark" viewBox="0 0 18 18" aria-hidden="true"><path d="M6.6 2h4.8l-1 9.2H7.6z"/><circle cx="9" cy="14.6" r="1.9"/></svg></th>
           <th data-sort="decision" tabindex="0">Decision</th>
-          <th>Remark</th>
+          <th title="Grey: the helper's note (skill-ups, food). Speech bubble: your remark, click to change it.">Notes</th>
         </tr></thead>
         <tbody id="rows"></tbody>
       </table>
@@ -623,9 +646,10 @@ const SERVED = location.protocol === "http:" || location.protocol === "https:";
 // The helper holds the notes. This page sends it only the single changes made here and takes over
 // its copy in return, so a page that was opened earlier cannot undo what another one saved.
 // A change is { char: character or null for a legacy note, id: itemId, and d, r or remove }.
-// A note's fields: decision, remark, twink to send to, and "a": "auto" on a decision set by the helper's rules, "off" where
-// the player cleared a recommendation. Without "a" the player decided.
-const NOTE_FIELDS = ["d", "r", "t", "a"];
+// A note's fields: decision, the player's remark, twink to send to, "a": "auto" on a decision set by the helper's rules,
+// "off" where the player cleared a recommendation (without "a" the player decided), and "n", the rules' own note
+// (skill-ups, food), which only the helper writes.
+const NOTE_FIELDS = ["d", "r", "t", "a", "n"];
 let notesTimer = null, notesFailed = false;
 let unsent = [];    // changes not sent yet
 let sending = [];   // changes in the request that is under way
@@ -636,7 +660,7 @@ function applyChanges(notes, changes) {
     if (!c.remove) for (const f of NOTE_FIELDS) if (f in c) next[f] = c[f];
     for (const f of NOTE_FIELDS) if (!next[f]) delete next[f];
     if (next.a === "auto" && !next.d) delete next.a;
-    if (!next.d && !next.r && !next.a) delete bucket[c.id]; else bucket[c.id] = next;
+    if (!next.d && !next.r && !next.a && !next.n) delete bucket[c.id]; else bucket[c.id] = next;
   }
 }
 // Every note of a notes object as a list of changes.
@@ -667,7 +691,7 @@ function assignLegacy() {
   change(changes);
 }
 const notesSignature = n => {
-  const bucket = b => Object.keys(b).map(k => [k, (b[k] || {}).d || "", (b[k] || {}).r || "", (b[k] || {}).t || "", (b[k] || {}).a || ""]);
+  const bucket = b => Object.keys(b).map(k => [k, (b[k] || {}).d || "", (b[k] || {}).r || "", (b[k] || {}).t || "", (b[k] || {}).a || "", (b[k] || {}).n || ""]);
   return JSON.stringify([bucket(n.legacy), Object.keys(n.chars).sort().filter(k => Object.keys(n.chars[k]).length).map(k => [k, bucket(n.chars[k])])]);
 };
 function adoptNotes(notes, mtime) {
@@ -924,6 +948,33 @@ async function pollServer() {
 // The character whose skills colour the profession columns: the one shown, unless another is picked in the filter bar.
 function profKey() { return state.profChar && state.db && state.db.chars[state.profChar] ? state.profChar : state.charKey; }
 function note(id) { return (state.notes.chars[state.charKey] || {})[id] || {}; }    // of the character shown
+// The Notes column: the helper's note as a grey icon, the player's remark as a speech bubble (outlined while empty).
+// Both show their text on hover; a click on the bubble opens the remark dialog.
+const ICON_RULES = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>`;
+const ICON_REMARK = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>`;
+function notesCell(nt, it) {
+  const rules = nt.n ? `<span class="rulenote" tabindex="0" title="${esc(nt.n)}" aria-label="Helper's note: ${esc(nt.n)}">${ICON_RULES}</span>` : `<span class="rulenote none"></span>`;
+  const mine = `<button type="button" class="remark${nt.r ? " has" : ""}" data-role="remark" title="${esc(nt.r || "Add a remark")}"
+    aria-label="${nt.r ? "Remark: " + esc(nt.r) + ". Click to change" : "Add a remark for " + esc(it.name)}">${ICON_REMARK}</button>`;
+  return rules + mine;
+}
+let remarkFor = null;
+function openRemark(id) {
+  const row = buildRows().find(r => String(r.id) === String(id));
+  const nt = note(id);
+  remarkFor = String(id);
+  $("remark-title").textContent = row ? row.it.name : "Remark";
+  $("remark-rules").textContent = nt.n || "";
+  $("remark-rules-box").hidden = !nt.n;
+  $("remark-text").value = nt.r || "";
+  $("remark").showModal();
+  $("remark-text").focus();
+}
+function saveRemark(text) {
+  if (remarkFor != null) setNote(remarkFor, { r: text.trim() });
+  $("remark").close();
+  render();
+}
 function setNote(id, patch) {
   if (state.charKey) change([Object.assign({ char: state.charKey, id: String(id) }, patch)]);
 }
@@ -2434,7 +2485,7 @@ function visibleRows(all) {
     if (state.dec !== "*" && d !== state.dec) return false;
     if (!matchesView(row)) return false;
     if (s) {
-      const hay = [row.it.name, row.it.type, row.it.subType, note(row.id).r, ...row.quests.map(q => q.name), ...row.recipes.map(r => r.name + " " + r.prof)]
+      const hay = [row.it.name, row.it.type, row.it.subType, note(row.id).r, note(row.id).n, ...row.quests.map(q => q.name), ...row.recipes.map(r => r.name + " " + r.prof)]
         .join(" ").toLowerCase();
       if (!hay.includes(s)) return false;
     }
@@ -2567,7 +2618,7 @@ function render() {
       <td class="num">${auctionHtml(row, c)}</td>
       ${questCell(row)}${cols.map(col => profCell(row, col)).join("")}${crateData ? crateCell(row, crateData) : ""}
       <td>${decisionButtons(it, nt, row.id)}${nt.d === "twink" ? twinkSelect(row.id, it, nt) : ""}</td>
-      <td><input type="text" data-role="remark" value="${esc(nt.r || "")}" placeholder="Remark" aria-label="Remark for ${esc(it.name)}"></td>
+      <td class="notes">${notesCell(nt, it)}</td>
     </tr>`;
   }).join("") || `<tr><td colspan="${13 + cols.length + (crateData ? 1 : 0)}" class="none">Nothing matches these filters.</td></tr>`;
 
@@ -2830,9 +2881,15 @@ $("rows").addEventListener("change", e => {
   const again = document.querySelector(`tr[data-id="${tr.dataset.id}"] select[data-role="twink"]`);
   if (again) again.focus();
 });
-$("rows").addEventListener("input", e => {
-  const tr = e.target.closest("tr[data-id]");
-  if (tr && e.target.dataset.role === "remark") setNote(tr.dataset.id, { r: e.target.value });
+$("rows").addEventListener("click", e => {
+  const btn = e.target.closest("button[data-role=remark]"), tr = btn && btn.closest("tr[data-id]");
+  if (tr) openRemark(tr.dataset.id);
+});
+$("remark-save").onclick = () => saveRemark($("remark-text").value);
+$("remark-clear").onclick = () => saveRemark("");
+$("remark-cancel").onclick = () => $("remark").close();
+$("remark-text").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); saveRemark($("remark-text").value); }
 });
 $("rows").addEventListener("focusout", () => { if (state.renderPending) setTimeout(() => { if (state.renderPending) render(); }, 50); });
 $("install-go").onclick = installAddon;

@@ -43,7 +43,7 @@ local function noteFor(itemID)
   local edit = edits and edits[itemID]
   if type(edit) ~= "table" then return note end
   local d = edit.d ~= "" and edit.d or nil
-  return { d = d, r = note and note.r, t = d == "twink" and note and note.d == "twink" and note.t or nil }
+  return { d = d, r = note and note.r, n = note and note.n, t = d == "twink" and note and note.d == "twink" and note.t or nil }
 end
 local bankOpen = false
 local scanQueued = false
@@ -452,6 +452,119 @@ local function scanSkills()
 end
 
 ---------------------------------------------------------------------------
+-- Talents: points spent per tree, for the page's choice of food
+---------------------------------------------------------------------------
+
+-- Forever 1.60 keeps the talents as nodes of one trait tree per spec group (dual spec: groups 1 and 2), the three
+-- classic trees side by side. The tree names its parts (GetGroupDisplayInfoByTreeID, node.groupIDs); without those
+-- a part is a band of node columns (posX), a gap well above the usual step starting the next band. The classic tab
+-- functions answer there with one tab and no points (reported by other addons); they are the fallback for a client
+-- that has no trait tree. Stores {active = group, specs = {[group] = {points = {a, b, c}, names = {...}}},
+-- points and names of the active spec, from = "traits" or "tabs", at}.
+local function talentsFromTabs()
+  local count = plain(try(GetNumTalentTabs))
+  if type(count) ~= "number" or count < 2 then return nil end
+  local points, names, total = {}, {}, 0
+  for tab = 1, count do
+    local a, b, c, d, e = try(GetTalentTabInfo, tab)
+    local spent, name
+    if type(plain(a)) == "string" then name, spent = plain(a), plain(c) else name, spent = plain(b), plain(e) end
+    if type(spent) ~= "number" then return nil end
+    points[tab], names[tab], total = spent, name, total + spent
+  end
+  if total == 0 then return nil end
+  return { points = points, names = names }
+end
+
+local function readTraitConfig(configID)
+  local config = try(C_Traits.GetConfigInfo, configID)
+  local treeID = type(config) == "table" and type(config.treeIDs) == "table" and plain(config.treeIDs[1])
+  if type(treeID) ~= "number" then return nil end
+  local nodeIDs = try(C_Traits.GetTreeNodes, treeID)
+  if type(nodeIDs) ~= "table" then return nil end
+  -- The tree's named parts, in their display order.
+  local parts, partOf = {}, {}
+  local displays = try(C_Traits.GetGroupDisplayInfoByTreeID, treeID)
+  for _, d in ipairs(type(displays) == "table" and displays or {}) do
+    local id = type(d) == "table" and plain(d.groupID)
+    if type(id) == "number" then
+      local name = plain(d.displayName)
+      parts[#parts + 1] = { id = id, order = tonumber(plain(d.orderIndex)) or #parts, name = type(name) == "string" and name or nil }
+    end
+  end
+  table.sort(parts, function(x, y) return x.order < y.order end)
+  for i, part in ipairs(parts) do partOf[part.id] = i end
+  local byPart, columns, xs = {}, {}, {}
+  for i = 1, #parts do byPart[i] = 0 end
+  for _, nodeID in ipairs(nodeIDs) do
+    local node = try(C_Traits.GetNodeInfo, configID, nodeID)
+    if type(node) == "table" then
+      local ranks = tonumber(plain(node.ranksPurchased)) or 0
+      local part
+      for _, g in ipairs(type(node.groupIDs) == "table" and node.groupIDs or {}) do
+        part = part or partOf[plain(g)]
+      end
+      if part then byPart[part] = byPart[part] + ranks end
+      local x = plain(node.posX)
+      if type(x) == "number" then
+        if not columns[x] then columns[x] = 0; xs[#xs + 1] = x end
+        columns[x] = columns[x] + ranks
+      end
+    end
+  end
+  if #parts >= 2 then
+    local names = {}
+    for i, part in ipairs(parts) do names[i] = part.name or "" end
+    return { points = byPart, names = names }
+  end
+  if #xs < 3 then return nil end
+  table.sort(xs)
+  local step
+  for i = 2, #xs do
+    local gap = xs[i] - xs[i - 1]
+    if gap > 0 and (not step or gap < step) then step = gap end
+  end
+  local points = { columns[xs[1]] }
+  for i = 2, #xs do
+    if xs[i] - xs[i - 1] > step * 2 then points[#points + 1] = 0 end
+    points[#points] = points[#points] + columns[xs[i]]
+  end
+  return { points = points }
+end
+
+local function talentsFromTraits()
+  if not C_Traits then return nil end
+  local S = C_SpecializationInfo
+  local specs, active = {}, nil
+  if S and S.GetCombatConfigIDForSpecGroup then
+    active = plain(try(S.GetActiveSpecGroup)) or plain(try(GetActiveTalentGroup))
+    for group = 1, 2 do
+      local configID = plain(try(S.GetCombatConfigIDForSpecGroup, group))
+      if type(configID) == "number" then specs[group] = readTraitConfig(configID) end
+    end
+  end
+  if not next(specs) and C_ClassTalents then
+    local configID = plain(try(C_ClassTalents.GetActiveConfigID))
+    if type(configID) == "number" then specs[1] = readTraitConfig(configID); active = 1 end
+  end
+  if not next(specs) then return nil end
+  if type(active) ~= "number" or not specs[active] then active = next(specs) end
+  return { specs = specs, active = active, from = "traits" }
+end
+
+local function scanTalents()
+  local t = talentsFromTraits()
+  if not t then
+    local tabs = talentsFromTabs()
+    if tabs then t = { specs = { tabs }, active = 1, from = "tabs" } end
+  end
+  if not t then return nil end
+  t.points, t.names = t.specs[t.active].points, t.specs[t.active].names
+  t.at = time()
+  return t
+end
+
+---------------------------------------------------------------------------
 -- Recipes (read while a profession window is open)
 ---------------------------------------------------------------------------
 
@@ -595,6 +708,8 @@ local function scan()
 
   C.questLog = scanQuestLog()
   C.skills = scanSkills()
+  local ok, talents = pcall(scanTalents)
+  if ok and talents then C.talents = talents end      -- otherwise keep the last good one
   C.level = UnitLevel("player")
   C.money = plain(GetMoney and GetMoney())
   C.questie = indexState
@@ -695,10 +810,15 @@ local function addNoteLines(tooltip, itemID)
     if note.d == "twink" and type(note.t) == "string" and note.t ~= "" then label = "Send to " .. note.t end
     tooltip:AddLine("BagBoard: " .. label, d[2], d[3], d[4])
   end
-  if type(note.r) == "string" and note.r ~= "" then
-    tooltip:AddLine((d and "" or "BagBoard: ") .. note.r, 0.91, 0.88, 0.83, true)
+  local r = type(note.r) == "string" and note.r ~= "" and note.r or nil
+  local n = type(note.n) == "string" and note.n ~= "" and note.n or nil
+  if r then
+    tooltip:AddLine((d and "" or "BagBoard: ") .. r, 0.91, 0.88, 0.83, true)
   end
-  if d or note.r then tooltip:Show() end
+  if n then                       -- the helper's rules: skill-ups and food, in grey
+    tooltip:AddLine(((d or r) and "" or "BagBoard: ") .. n, 0.6, 0.6, 0.6, true)
+  end
+  if d or r or n then tooltip:Show() end
 end
 
 local function onTooltipItem(tooltip, data)
@@ -1142,6 +1262,7 @@ function handlers.QUEST_COMPLETE() pcall(noteWritCustomer) end
 for _, event in ipairs({
   "BAG_UPDATE_DELAYED", "PLAYERBANKSLOTS_CHANGED", "BANK_TABS_CHANGED", "QUEST_LOG_UPDATE",
   "SKILL_LINES_CHANGED", "PLAYER_LEVEL_UP", "GET_ITEM_INFO_RECEIVED", "PLAYER_MONEY", "PLAYER_EQUIPMENT_CHANGED",
+  "PLAYER_TALENT_UPDATE", "CHARACTER_POINTS_CHANGED", "TRAIT_CONFIG_UPDATED", "ACTIVE_TALENT_GROUP_CHANGED",
 }) do
   handlers[event] = function() requestScan() end
 end

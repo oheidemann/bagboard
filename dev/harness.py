@@ -19,7 +19,7 @@ UIParent = {}
 GameTooltip = setmetatable({}, { __index = function() return function() end end })
 function CreateFrame(kind, name)
   local f = { events = {}, scripts = {} }
-  local known = { ADDON_LOADED=1, PLAYER_LOGIN=1, PLAYER_LOGOUT=1, BAG_UPDATE_DELAYED=1, BANKFRAME_OPENED=1, BANKFRAME_CLOSED=1,
+  local known = { TRAIT_CONFIG_UPDATED=1, PLAYER_TALENT_UPDATE=1, ACTIVE_TALENT_GROUP_CHANGED=1, ADDON_LOADED=1, PLAYER_LOGIN=1, PLAYER_LOGOUT=1, BAG_UPDATE_DELAYED=1, BANKFRAME_OPENED=1, BANKFRAME_CLOSED=1,
     MERCHANT_SHOW=1, MERCHANT_UPDATE=1, MERCHANT_CLOSED=1, QUEST_PROGRESS=1, QUEST_COMPLETE=1,
     QUEST_LOG_UPDATE=1, TRADE_SKILL_SHOW=1, TRADE_SKILL_LIST_UPDATE=1, GET_ITEM_INFO_RECEIVED=1, PLAYER_MONEY=1, PLAYER_LEVEL_UP=1 }
   function f:RegisterEvent(e) if not known[e] then error("Attempt to register unknown event " .. e) end self.events[e] = true end
@@ -375,6 +375,63 @@ function GetTitleText() return "Die Tore Ahn'Qirajs" end
 fire("QUEST_PROGRESS")
 expect("other quests not noted", BagBoardDB.writCustomers[123] == nil)
 UnitName = realUnitName
+-- Talents as Forever 1.60 has them: the classic functions answer with one tab and no points, the talents are
+-- nodes of one trait tree per spec group, the three classic trees side by side (columns 600 apart, 1800 between
+-- trees) and named as groups of the tree. Spec 1 is 0/30/5 (active), spec 2 is 20/0/0.
+function GetNumTalentTabs() return 1 end
+function GetTalentTabInfo(tab) return 1, "Schamane", "", 0, 0 end
+local NAMES = { "Elementar", "Verstärkung", "Wiederherstellung" }
+local function ranksOf(spec, tree, col, row)
+  if spec == 1 then
+    return (tree == 1 and row <= 5 and col <= 2) and 2 or ((tree == 2 and row == 1 and col == 0) and 5 or 0)
+  end
+  return (tree == 0 and row <= 5 and col <= 1) and 2 or 0
+end
+local NODES, nodeIDs = {}, {}
+for tree = 0, 2 do
+  for col = 0, 3 do
+    for row = 1, 7 do
+      local id = 1000 + tree * 100 + col * 10 + row
+      NODES[id] = { tree = tree, col = col, row = row }
+      nodeIDs[#nodeIDs + 1] = id
+    end
+  end
+end
+local WITH_GROUPS = true
+local function nodeInfo(config, id)
+  local n = NODES[id]
+  return { posX = 1000 + n.tree * 4200 + n.col * 600, posY = n.row * 600,
+    ranksPurchased = ranksOf(config == 71 and 1 or 2, n.tree, n.col, n.row),
+    groupIDs = WITH_GROUPS and { 500 + n.tree } or {} }
+end
+C_SpecializationInfo = {
+  GetActiveSpecGroup = function() return 1 end,
+  GetCombatConfigIDForSpecGroup = function(group) return ({ 71, 72 })[group] end,
+}
+C_Traits = {
+  GetConfigInfo = function(id) return { treeIDs = { 9 } } end,
+  GetTreeNodes = function(id) return nodeIDs end,
+  GetNodeInfo = nodeInfo,
+  GetGroupDisplayInfoByTreeID = function(tree)
+    if not WITH_GROUPS then return {} end
+    return { { groupID = 502, orderIndex = 3, displayName = NAMES[3] }, { groupID = 500, orderIndex = 1, displayName = NAMES[1] },
+      { groupID = 501, orderIndex = 2, displayName = NAMES[2] } }
+  end,
+}
+fire("TRAIT_CONFIG_UPDATED"); runTimers(3)
+local T = BagBoardDB.chars[key].talents
+local s1, s2 = T and T.specs[1], T and T.specs[2]
+expect("both specs read from the trait tree, named", T and T.from == "traits" and T.active == 1
+  and s1.points[1] == 0 and s1.points[2] == 30 and s1.points[3] == 5 and s1.names[2] == "Verstärkung"
+  and s2.points[1] == 20 and s2.points[2] == 0 and T.points == s1.points)
+-- Without named parts and spec groups: the bands of columns of the active config.
+WITH_GROUPS, C_SpecializationInfo = false, nil
+C_ClassTalents = { GetActiveConfigID = function() return 71 end }
+BagBoardDB.chars[key].talents = nil
+fire("TRAIT_CONFIG_UPDATED"); runTimers(3)
+T = BagBoardDB.chars[key].talents
+expect("talents from the columns without named parts", T and T.active == 1 and T.specs[2] == nil and T.names == nil
+  and #T.points == 3 and T.points[1] == 0 and T.points[2] == 30 and T.points[3] == 5)
 BagBoardDB.edits[key][2589] = { d = "toss", at = time() + 100 }     -- for the helper test: one change left in the saved file
 fire("PLAYER_LOGOUT")
 ''')
