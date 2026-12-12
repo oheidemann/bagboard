@@ -9,12 +9,13 @@
   :root {
     --bg: #14110f; --panel: #1d1916; --panel2: #262019; --line: #3a3027; --row-line: #2a231d; --row-hover: #1a1613;
     --text: #e9e1d3; --muted: #9a8f7e; --gold: #f0c05a; --accent: #c8963c; --on-accent: #1a1408;
-    --good: #7ecf6a; --warn: #f0c05a; --bad: #e0685a; --info: #6fb3e0;
+    --good: #7ecf6a; --merchant: #e8dc5a; --craft: #b994e8; --warn: #f0c05a; --bad: #e0685a; --info: #6fb3e0;
     /* item quality, as in game */
     --q0: #9d9d9d; --q1: #ffffff; --q2: #1eff00; --q3: #3d9bff; --q4: #c77dff; --q5: #ff8000;
     /* skill-up and quest difficulty: text colour and the outline that goes with it */
     --red: #f0705f; --red-line: #e04a3a; --orange: #ff9a66; --orange-line: #ff8040;
     --yellow: #e6da6a; --yellow-line: #d8c93c; --green: #7ecf6a; --green-line: #40bf40;
+    --grey: #c4c4c4; --grey-line: #8c8c8c;
   }
 
   /* ---------- Base ---------- */
@@ -132,13 +133,17 @@
   .uses { display: flex; flex-wrap: wrap; gap: 4px; max-width: 520px; }
   .use { font-size: 12px; padding: 2px 7px; border-radius: 5px; background: var(--panel2); border: 1px solid var(--line); white-space: nowrap; }
   .use.log { border-color: var(--good); color: var(--good); }
+  .use svg.known { width: 12px; height: 12px; margin-left: 4px; vertical-align: -2px; stroke: currentColor; stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+  .use svg.known.ask { stroke-width: 1.1; }
+  .use .learnat { margin-left: 4px; }
+  .use svg.known.ask .dot { fill: currentColor; stroke: none; }
   .use.open { border-color: var(--info); color: var(--info); }
   .use.done, .use.other { color: var(--muted); text-decoration: line-through; }
   .use.Hard { border-color: var(--red-line); color: var(--red); }
   .use.Optimal { border-color: var(--orange-line); color: var(--orange); }
   .use.Medium { border-color: var(--yellow-line); color: var(--yellow); }
   .use.Easy { border-color: var(--green-line); color: var(--green); }
-  .use.Trivial { color: var(--muted); }
+  .use.Trivial { border-color: var(--grey-line); color: var(--grey); }
 
   /* ---------- Number buttons in the quest and profession columns ---------- */
   button.profcell { font-size: 12px; padding: 2px 6px; min-width: 38px; font-variant-numeric: tabular-nums; }
@@ -165,16 +170,58 @@
   .decide button[data-dec=keep][aria-pressed=true] { background: var(--good); border-color: var(--good); }
   .decide button[data-dec=forever][aria-pressed=true] { background: var(--muted); border-color: var(--muted); }
   .decide button[data-dec=auction][aria-pressed=true] { background: var(--gold); border-color: var(--gold); }
-  .decide button[data-dec=toss][aria-pressed=true] { background: var(--bad); border-color: var(--bad); }
   .decide button[data-dec=twink][aria-pressed=true] { background: var(--info); border-color: var(--info); }
+  .decide button[data-dec=sell][aria-pressed=true] { background: var(--gold); border-color: var(--gold); }
+  .decide button[data-dec=craft][aria-pressed=true] { background: var(--craft); border-color: var(--craft); }
+  .decide.auto button[data-dec=craft][aria-pressed=true] { color: var(--craft); }
   /* set by the board's rules, not by the player: outlined instead of filled. After the fills above, which it undoes. */
   .decide.auto button[aria-pressed=true] { background: transparent; border-style: dashed; border-width: 2px; }
   .decide.auto button[data-dec=keep][aria-pressed=true] { color: var(--good); }
   .decide.auto button[data-dec=twink][aria-pressed=true] { color: var(--info); }
+  .decide.auto button[data-dec=sell][aria-pressed=true] { color: var(--gold); }
 
-  .amount { display: flex; gap: 6px; align-items: baseline; margin-top: 4px; white-space: nowrap; }
-  .amount input { width: 64px; }
+  .amount { display: flex; gap: 6px; align-items: baseline; white-space: nowrap; }
+  .amount input { width: 72px; }
   .amount b { color: var(--gold); font-weight: 600; }
+  /* Auction cell: the Umbral Market arrow left of the price, centred over both lines; the price stays right-aligned. */
+  .auc { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .auc > div { text-align: right; }
+  a.market { color: var(--muted); text-decoration: none; font-size: 13px; padding: 2px 3px; border-radius: 4px; }
+  a.market:hover { color: var(--gold); background: rgba(240, 192, 90, .12); }
+
+  /* The board's Decision cell: only the decision taken, one line; a click opens the decision dialog. */
+  td.decision { white-space: nowrap; }
+  button.dchip { display: inline-flex; gap: 6px; align-items: center; height: 30px; padding: 0 10px; max-width: 220px; vertical-align: middle;
+    color: var(--muted); }
+  button.dchip span { overflow: hidden; text-overflow: ellipsis; }
+  button.dchip svg, .rest svg { width: 16px; height: 16px; flex: none; stroke: currentColor; stroke-width: 1.5; fill: none; }
+  button.dchip.keep { background: var(--good); border-color: var(--good); color: var(--on-accent); }
+  button.dchip.forever { background: var(--muted); border-color: var(--muted); color: var(--on-accent); }
+  button.dchip.auction { background: var(--gold); border-color: var(--gold); color: var(--on-accent); }
+  button.dchip.toss { background: var(--merchant); border-color: var(--merchant); color: var(--on-accent); }
+  button.dchip.destroy { background: var(--bad); border-color: var(--bad); color: var(--on-accent); }
+  button.dchip.craft { background: var(--craft); border-color: var(--craft); color: var(--on-accent); }
+  button.dchip.auto.craft { color: var(--craft); }
+  button.dchip.twink { background: var(--info); border-color: var(--info); color: var(--on-accent); }
+  /* set by the board's rules: outlined in the decision's colour instead of filled */
+  button.dchip.auto { background: transparent; border-style: dashed; border-width: 2px; }
+  button.dchip.auto.keep { color: var(--good); } button.dchip.auto.auction { color: var(--gold); }
+  button.dchip.auto.toss { color: var(--merchant); } button.dchip.auto.destroy { color: var(--bad); } button.dchip.auto.twink { color: var(--info); } button.dchip.auto.forever { color: var(--muted); }
+  button.dchip.none { border-style: dashed; }
+  .rest { display: inline-flex; gap: 3px; align-items: center; margin-left: 8px; vertical-align: middle; font-weight: 600; }
+  .rest.auction { color: var(--gold); } .rest.toss { color: var(--merchant); }
+  /* A popover at the chip that opened it (placed by placeDecide()), not a centred dialog. */
+  #decide { position: fixed; margin: 0; width: 540px; padding: 14px 16px; box-shadow: 0 8px 28px rgba(0, 0, 0, .55); }
+  #decide::backdrop { background: transparent; }
+  #decide h2 { font-size: 16px; margin-bottom: 2px; }
+  #decide p { margin: 4px 0; }
+  #decide .actions { margin-top: 10px; }
+  #decide .decide { margin: 6px 0 4px; }
+  #decide .decide { flex-wrap: wrap; }
+  #decide .decide button { width: auto; gap: 6px; padding: 0 10px; }
+  #decide .row { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
+  #decide .row[hidden] { display: none; }
+  #decide .row > label { min-width: 90px; }
 
   /* ---------- Notes column ---------- */
   td.notes { white-space: nowrap; }
@@ -349,8 +396,8 @@
     </select>
     <label class="check" title="As if bags and banks were empty"><input type="checkbox" id="craft-nostock"> Ignore our materials</label>
     <label class="check" title="Only what needs nothing bought"><input type="checkbox" id="craft-ready"> All materials at hand</label>
-    <select id="craft-learned" aria-label="Product recipe" title="Which recipes count for the product. Trainer recipes count as learnable."><option value="any">Product: also not learnable yet</option><option value="learned">Product: known</option><option value="now">Product: known & learnable</option><option value="soon">Product: learnable within +25</option></select>
-    <select id="craft-learned-steps" aria-label="Recipes in between" title="Which recipes may make materials in between. The rest is bought."><option value="any">Steps: also not learnable yet</option><option value="learned">Steps: known</option><option value="now">Steps: known & learnable</option><option value="soon">Steps: learnable within +25</option></select>
+    <select id="craft-learned" aria-label="Product recipe" title="Which recipes count for the product. Trainer recipes count as learnable."><option value="any">Product: all</option><option value="learned">Product: known</option><option value="now">Product: learnable</option><option value="soon">Product: learnable soon</option></select>
+    <select id="craft-learned-steps" aria-label="Recipes in between" title="Which recipes may make materials in between. The rest is bought."><option value="any">Steps: all</option><option value="learned">Steps: known</option><option value="now">Steps: learnable</option><option value="soon">Steps: learnable soon</option></select>
     <label class="check" title="Also show products that cannot be auctioned"><input type="checkbox" id="craft-bound"> Soulbound products</label>
   </div>
   <div class="scroll"><table>
@@ -358,6 +405,7 @@
       <th rowspan="2" class="num" data-csort="price" tabindex="0" title="Auction price minus the 5% cut, or the merchant price if higher">Sells for</th>
       <th colspan="2" class="group sep" title="Everything bought">Materials only</th>
       <th colspan="4" class="group sep" id="craft-prodhead">Using stock</th>
+      <th rowspan="2" class="num sep" data-csort="recipe" tabindex="0" title="For a recipe none of the makers knows: what its recipe item costs, and after how many crafts it pays for itself (with all materials bought)">Recipe</th>
       <th rowspan="2" class="sep" data-csort="skill" tabindex="0">Who can make it</th></tr>
       <tr><th class="num sep" data-csort="buyall" tabindex="0" title="All materials bought, at a merchant or the auction house">Costs</th>
       <th class="num" data-csort="buyprofit" tabindex="0" title="Sells for minus costs">Profit</th>
@@ -435,6 +483,18 @@
     <button id="remark-cancel">Cancel</button>
     <button id="remark-save" class="primary">Save</button>
   </div>
+</dialog>
+
+<dialog id="decide" aria-labelledby="decide-title">
+  <h2 id="decide-title"></h2>
+  <p id="decide-have" class="sub"></p>
+  <div id="decide-buttons"></div>
+  <p id="decide-hint" class="sub"></p>
+  <div id="decide-twink" class="row"><label>Send to</label><span id="decide-twink-box"></span></div>
+  <div id="decide-recipe" class="row"><label for="decide-c">Make</label><span id="decide-recipe-box"></span></div>
+  <div id="decide-amount" class="row"><label for="decide-k">How many</label><span id="decide-amount-box"></span></div>
+  <p id="decide-rest" class="sub"></p>
+  <div class="actions"><button id="decide-close" class="primary">Done</button></div>
 </dialog>
 
 <dialog id="twinks" class="wide" aria-labelledby="twinks-title">
@@ -625,7 +685,7 @@ function parseSavedVariables(text) {
 const list = v => Array.isArray(v) ? v : (v && typeof v === "object" ? Object.values(v) : []);
 
 // ---------- state ----------
-const DECISIONS = [["", "Undecided"], ["forever", "Keep forever"], ["keep", "Keep"],["auction", "Auction"], ["toss", "Toss"], ["twink", "Twink"]];
+const DECISIONS = [["", "Undecided"], ["forever", "Keep forever"], ["keep", "Keep"],["auction", "Auction"], ["toss", "Merchant"], ["twink", "Twink"], ["craft", "Craft"]];
 const NOTES_KEY = "bagboard.notes.v2", NOTES_KEY_V1 = "bagboard.notes.v1";
 const WOWHEAD = "https://www.wowhead.com/forever/de/";
 const $ = id => document.getElementById(id);
@@ -653,8 +713,9 @@ const SERVED = location.protocol === "http:" || location.protocol === "https:";
 // A note's fields: decision, the player's remark, twink to send to, "a": "auto" on a decision set by the helper's rules,
 // "off" where the player cleared a recommendation (without "a" the player decided), and "n", the rules' own note
 // (skill-ups, food), which only the helper writes. With Keep and Twink: "k", how many (empty: all), and "s", what
-// becomes of the rest ("auction" or "toss"; the addon sells Toss stacks beyond the amount at a merchant).
-const NOTE_FIELDS = ["d", "r", "t", "a", "n", "k", "s"];
+// becomes of the rest ("auction" or "toss"; the addon sells Toss stacks beyond the amount at a merchant). With Craft:
+// "c", the recipe (spell ID) the item is made into.
+const NOTE_FIELDS = ["d", "r", "t", "a", "n", "k", "s", "c"];
 let notesTimer = null, notesFailed = false;
 let unsent = [];    // changes not sent yet
 let sending = [];   // changes in the request that is under way
@@ -666,6 +727,7 @@ function applyChanges(notes, changes) {
     for (const f of NOTE_FIELDS) if (!next[f]) delete next[f];
     if (next.a === "auto" && !next.d) delete next.a;
     if (next.d !== "keep" && next.d !== "twink") { delete next.k; delete next.s; }
+    if (next.d !== "craft") delete next.c;
     if (!next.d && !next.r && !next.a && !next.n) delete bucket[c.id]; else bucket[c.id] = next;
   }
 }
@@ -697,7 +759,7 @@ function assignLegacy() {
   change(changes);
 }
 const notesSignature = n => {
-  const bucket = b => Object.keys(b).map(k => [k, (b[k] || {}).d || "", (b[k] || {}).r || "", (b[k] || {}).t || "", (b[k] || {}).a || "", (b[k] || {}).n || "", (b[k] || {}).k || "", (b[k] || {}).s || ""]);
+  const bucket = b => Object.keys(b).map(k => [k, (b[k] || {}).d || "", (b[k] || {}).r || "", (b[k] || {}).t || "", (b[k] || {}).a || "", (b[k] || {}).n || "", (b[k] || {}).k || "", (b[k] || {}).s || "", (b[k] || {}).c || ""]);
   return JSON.stringify([bucket(n.legacy), Object.keys(n.chars).sort().filter(k => Object.keys(n.chars[k]).length).map(k => [k, bucket(n.chars[k])])]);
 };
 function adoptNotes(notes, mtime) {
@@ -1475,12 +1537,13 @@ function showRecipes(row, p, stepped) {
   };
   const line = r => {
     const colour = skillColour(r, p.rank);
-    const know = !scanned.has(r.id) ? "" : learned.has(r.id) ? ", learned" : ", not learned";
+    const know = !scanned.has(r.id) ? null : learned.has(r.id);
     return `<tr><td>${r.makes ? `<a class="name" href="${WOWHEAD}item=${r.makes}" ${tip}>${esc(r.name)}</a>` : `<a class="name" href="${WOWHEAD}spell=${r.id}" ${noTip}>${esc(r.name)}</a>`}<div class="sub">${r.en && r.en !== r.name ? esc(r.en) + " · " : ""}${r.makes ? `<a class="recipelink" href="${WOWHEAD}spell=${r.id}" ${noTip}>recipe</a>` : ""}</div>${onward(r)}</td>
       <td class="num">×${r.qty}</td><td class="num price">${priceCellHtml(r, priceCtx)}</td><td class="num">${r.yellow}</td><td class="num">${greenAt(r)}</td><td class="num">${r.grey}</td>
-      <td><div class="uses">${colour ? `<span class="use ${colour}">${p.others.length ? esc(profKey()) + ": " : ""}${COLOUR_WORDS[colour]}${know}</span>` : ""}${p.others.map(o => {
+      <td><div class="uses">${colour ? `<span class="use ${colour}" title="${esc(COLOUR_WORDS[colour] + " at skill " + p.rank + (know == null ? "" : know ? ", learned" : ", not learned") + (know !== true && r.learn > p.rank ? ", learn at " + r.learn : "") +
+        (know !== true && r.teach ? sourceLines(recipeSource(r.teach, profKey())).map(l => "\n" + l).join("") : ""))}">${esc(profKey())}${knownIcon(know, r.learn, p.rank)}</span>` : ""}${p.others.map(o => {
         const theirs = skillColour(r, o.rank);
-        return `<span class="use ${theirs}">${esc(o.key)}: ${COLOUR_WORDS[theirs]}</span>`;
+        return `<span class="use ${theirs}" title="${esc(COLOUR_WORDS[theirs] + " at skill " + o.rank)}">${esc(o.key)}</span>`;
       }).join("")}</div></td></tr>`;
   };
   const sorted = recipes => recipes.slice().sort((a, b) => a.yellow - b.yellow || a.grey - b.grey);
@@ -1830,10 +1893,91 @@ function craftRows(ctx) {
 function craftVisible(rows) {
   return rows.filter(x => (!craft.prof || String(x.r.skill) === craft.prof) && (!craft.ready || craft.noStock || x.m.ready) && (craft.bound || !x.m.bound));
 }
+// For a recipe none of the makers knows: what its recipe item costs (auction house or merchant) and how many crafts
+// pay for it at the profit with all materials bought. null where someone knows it or no item teaches it.
+// A merchant that asks Merchant's Favor counts at its gold equivalent (favorRate(): the cheapest crate delivery per
+// point), where = "favor", with favor = the points and rate = that rate; other currencies have no equivalent.
+function learnCost(x, ctx) {
+  const t = x.r.teach;
+  if (!t || x.who.some(w => w.learned)) return null;
+  const src = recipeSource(t, ctx.key), p = x.m.buyAllProfit;
+  const offers = [];
+  const b = ctx.buyFrom(String(t));
+  if (b) offers.push(b);
+  for (const m of src.merchants) {
+    if (!m.costs.length) { if (m.price > 0) offers.push({ price: m.price, where: "merchant" }); continue; }
+    const favor = m.costs.every(c => c.short === "Favor") ? m.costs.reduce((n, c) => n + c.n, 0) : null, rate = favor && favorRate(ctx);
+    if (rate) offers.push({ price: m.price + Math.round(favor * rate.copper), where: "favor", favor, rate, merchant: m });
+  }
+  const other = src.merchants.find(m => m.costs.length);
+  const best = offers.sort((a, c) => a.price - c.price)[0];
+  if (!best) return { id: t, price: null, src, other };
+  return { ...best, id: t, crafts: p > 0 ? Math.ceil(best.price / p) : null, each: p, src, other };
+}
+const shortCrate = id => ((state.book.crates[id] || {}).name || "crate " + id).replace(/^[^:]+:\s*/, "");
+// What one Merchant's Favor costs in gold: the cheapest crate delivery (crate, cheapest package, less the silver), over
+// its Favor, with the Crates dialog's choices ("Fillings", Leistungsbonus) for the character and stock of ctx.
+// Only crates with a price count. { copper, id, row } or null; once per context. 0 when a delivery pays for itself.
+function favorRate(ctx) {
+  if ("favorRate" in ctx) return ctx.favorRate;
+  const book = state.book;
+  if (!book || !Object.keys(book.crates || {}).length) return ctx.favorRate = null;
+  const cctx = craftContext(ctx.key, "any", { final: "any", steps: crates.steps === "none" ? "learned" : crates.steps }, ctx.noStock);
+  const rows = Object.entries(book.crates).map(([id, c]) => crateRow(id, c, cctx)).filter(x => x.net != null && x.favor);
+  const top = rows.map(x => ({ copper: Math.max(0, x.net) / x.favor, id: x.id, row: x })).sort((a, b) => a.copper - b.copper)[0] || null;
+  return ctx.favorRate = top;
+}
+// Where an item that teaches a recipe comes from, for the character `key`'s faction: merchants seen selling it in game
+// (DB.merchants, with their prices and costs besides gold and the reputation they ask for), and from Questie's
+// database (DB.recipeSources) the NPCs that sell it and the quests that reward it. Drops are not shown, nor objects (chests)
+// for a recipe that also drops; `dropped` keeps such a recipe from being called "source unknown".
+const CURRENCY_NAMES = { 3402: "Merchant's Favor" };
+function recipeSource(itemID, key) {
+  const id = String(itemID), me = state.db.chars[key] || {}, side = me.faction === "Alliance" ? "A" : me.faction === "Horde" ? "H" : "";
+  const merchants = [];
+  for (const [npc, m] of Object.entries(state.db.merchants || {})) {
+    const it = m && m.items && m.items[id];
+    if (!it || (me.faction && m.faction && m.faction !== me.faction)) continue;
+    const costs = list(it.c).map(c => {
+      const [currency, item, n] = list(c);
+      return currency ? { n, name: CURRENCY_NAMES[currency] || (state.db.currencies || {})[currency] || "currency " + currency, short: currency === 3402 ? "Favor" : null }
+        : { n, name: itemName(item) };
+    });
+    merchants.push({ npc, name: m.name || "NPC " + npc, zone: m.zone, price: it.p || 0, costs, rep: it.rep ? list(it.rep) : null, at: it.at || m.at });
+  }
+  const book = state.db.recipeSources || {}, s = (book.items || {})[id] || {}, npcs = book.npcs || {};
+  const vendors = list(s.v).map(String).filter(n => !merchants.some(m => m.npc === n))
+    .map(n => ({ npc: n, ...(npcs[n] || {}) })).filter(v => !side || !v.side || v.side.includes(side));
+  const quests = list(s.q).map(q => (book.quests || {})[q] || "quest " + q);
+  return { merchants, vendors, dropped: !!s.d, objects: s.o || 0, quests, known: !!book.at };
+}
+const costText = (price, costs, short) => [...costs.map(c => c.n + " " + (short && c.short || c.name)), ...(price > 0 ? [money(price)] : [])].join(" + ");
+const merchantLine = m => "Sold by " + m.name + (m.zone ? " (" + m.zone + ")" : "") + " for " + (costText(m.price, m.costs) || "nothing") + (m.rep ? ", needs " + m.rep[0] + " " + m.rep[1] : "");
+// One line per way to get it, for tooltips; [] when nothing is known.
+function sourceLines(src) {
+  const out = [];
+  for (const m of src.merchants) out.push(merchantLine(m));
+  for (const v of src.vendors) out.push("Sold by " + (v.name || "NPC " + v.npc) + (v.zone ? " (" + v.zone + ")" : "") + (v.sub ? ", " + v.sub : "") + " (Questie; open its window once for the price)");
+  if (src.objects && !src.dropped) out.push("Found in " + src.objects + (src.objects === 1 ? " kind of object" : " kinds of object"));
+  for (const q of src.quests) out.push("Reward of the quest " + q);
+  return out;
+}
+// The shortest way to say it, for a table cell.
+// costShown: the cell shows the merchant's costs already (its tooltip names the merchant), so only the reputation.
+function sourceShort(src, costShown = false) {
+  const m = src.merchants.find(x => x.costs.length) || src.merchants[0];
+  if (m && m.costs.length && costShown) return m.rep ? m.rep[1] : "";     // the cell names cost and merchant already
+  if (m) return (m.costs.length ? costText(m.price, m.costs, true) : m.name) + (m.rep ? ", " + m.rep[1] : "");
+  if (src.vendors.length) return "vendor " + (src.vendors[0].name || "");
+  if (src.quests.length) return "quest";
+  if (src.objects && !src.dropped) return "object";
+  return src.known && !src.dropped ? "source unknown" : "";
+}
 function craftSort(rows) {
   const best = x => Math.max(-1, ...x.who.map(w => SKILL_COLOURS.indexOf(w.colour)));
   const value = { name: x => itemName(x.r.makes).toLowerCase(), goes: x => x.m.stock ? x.m.stock.first.goes + x.m.stock.last.goes / 1e6 : x.m.stock === null ? 0 : null, price: x => x.m.net || null, buyall: x => x.m.buyAll, buyprofit: x => x.m.buyAllProfit,
     cost: x => { const t = x.m.atMax || x.m; return t.unknown ? null : t.buyCost; }, profit: x => (x.m.atMax || x.m).profit, gain: x => (x.m.atMax || x.m).gain,
+    recipe: x => x.learn && x.learn.price != null ? (x.learn.crafts != null ? x.learn.crafts : 1e9) : null,
     skill: x => (x.mine ? SKILL_COLOURS.indexOf(x.mine.colour) + 10 : best(x)) }[craft.sort] || (x => x.m.net || null);     // a sort key of an older version: by price
   return rows.slice().sort((a, b) => {
     const va = value(a), vb = value(b);
@@ -1864,7 +2008,9 @@ function renderCraft() {
     return;
   }
   const ctx = craftContext(key, craft.who, { final: craft.learned, steps: craft.learnedSteps }, craft.noStock);
-  const all = craftRows(ctx), rows = craftSort(craftVisible(all));
+  const all = craftRows(ctx);
+  for (const x of all) x.learn = learnCost(x, ctx);
+  const rows = craftSort(craftVisible(all));
   const planned = craftView && all.find(x => String(x.r.id) === String(craftView));
   if (craftView && !planned && state.book) craftView = null;      // gone with new data (not merely before the recipe list is loaded)
   if (sheet === $("craft")) craftToUrl();
@@ -1894,7 +2040,7 @@ function renderCraft() {
       : rows.length + " of " + all.length + " recipes use something in the bags or bank of " + (groupNames.length > 1 ? groupNames.slice(0, -1).join(", ") + " and " + groupNames[groupNames.length - 1] + " (counted together: they can mail it to each other)" : groupNames[0]) +
       (chained ? ", " + chained + " of them through recipes in between." : "."));
   const tip = `target="_blank" rel="noopener" data-wh-rename-link="false"`, noTip = tip + ` data-disable-wowhead-tooltip="true"`;
-  $("craft-rows").innerHTML = rows.map(({ r, m, prof, who }) => {
+  $("craft-rows").innerHTML = rows.map(({ r, m, prof, who, learn }) => {
     const name = itemName(r.makes);
     const product = `<a class="name ${m.quality != null ? "q" + m.quality : ""}" href="${WOWHEAD}item=${r.makes}" ${tip}>${esc(name)}</a>
       <div class="sub">${esc(prof)} · <a class="recipelink" href="${WOWHEAD}spell=${r.id}" ${noTip}>${esc(r.name === name ? "recipe" : r.name)}</a> · <button type="button" class="linkish" data-plan="${r.id}" ${m.steps.length ? `title="${esc(stepsTip(m))}"` : ""}>plan${m.steps.length ? " (" + (m.steps.length + 1) + " steps)" : ""}</button></div>`;
@@ -1911,10 +2057,25 @@ function renderCraft() {
     const pair = cell => cell(lo, tipLo) + (hi !== lo ? `<div>${cell(hi, tipHi)}</div>` : "");
     const cost = pair(costOf), profit = pair((x, t) => signed(x.profit, t)), gain = pair((x, t) => signed(x.gain, t));
     const buyProfit = signed(m.buyAllProfit);
-    const chips = who.length ? who.map(w => `<span class="use ${w.colour}" title="${esc(prof + " " + w.rank + " · yellow " + r.yellow + ", green " + greenAt(r) + ", grey " + r.grey +
-        (w.learned == null ? "\nOpen the profession window in game to check" : w.learned ? "" : w.learn == null ? "\nTrainer recipe" : "\nLearn at " + w.learn))}">${esc(w.name)}: ${COLOUR_WORDS[w.colour]}${w.learned === false ? ", not learned" : w.learned ? ", learned" : ", unchecked"}${w.learned ? "" : w.learn == null ? ", learn skill unknown" : w.learn > w.rank ? ", learn at " + w.learn : ""}</span>`).join("")
+    const teach = learn && itemName(learn.id);
+    const srcLines = learn ? sourceLines(learn.src) : [], srcShort = learn ? sourceShort(learn.src, (learn.price == null || learn.where === "favor") && !!learn.other) : "";
+    const chips = who.length ? who.map(w => `<span class="use ${w.colour}" title="${esc(COLOUR_WORDS[w.colour] + " at " + prof + " " + w.rank + " · yellow " + r.yellow + ", green " + greenAt(r) + ", grey " + r.grey +
+        (w.learned == null ? "\nNot checked: open the profession window in game" : w.learned ? "\nLearned" : w.learn == null ? "\nNot learned, trainer recipe" : "\nNot learned, learn at " + w.learn) +
+        (w.learned !== true && learn && srcLines.length ? "\n" + srcLines.join("\n") : ""))}">${esc(w.name)}${knownIcon(w.learned, w.learn, w.rank)}</span>`).join("")
       : `<span class="sub">nobody has ${esc(prof)}</span>`;
-    return `<tr><td>${product}</td><td class="num">${price}</td><td class="num sep">${buyAll}</td><td class="num">${buyProfit}</td><td class="num sep">${goesHtml(m)}</td><td class="num">${cost}</td><td class="num">${profit}</td><td class="num">${gain}</td><td class="sep"><div class="uses">${chips}</div></td></tr>`;
+    const srcHtml = srcShort ? `<div class="sub src" title="${esc(teach + "\n" + (srcLines.join("\n") || "Questie does not know where it comes from"))}">${esc(srcShort)}</div>` : "";
+    const favorTip = l => l.favor + " Merchant's Favor from " + l.merchant.name + (l.merchant.zone ? " (" + l.merchant.zone + ")" : "") +
+      (l.merchant.price ? " plus " + money(l.merchant.price) : "") + ", at " + (l.rate.copper ? money(Math.round(l.rate.copper)) : "nothing") + " a point: " +
+      (l.rate.copper ? "the cheapest crate delivery, " : "a crate delivery pays for itself, ") + shortCrate(l.rate.id) + " with " + l.rate.row.best.n + " × " + itemName(l.rate.row.best.item) + " (Crates view)" +
+      (CRATE_FAVOR_GUESSED[l.rate.row.c.tier] ? "; its payout is guessed" : "");
+    const recipeCell = !learn ? "" : (learn.price == null
+      ? learn.other
+        ? `<span title="${esc(teach + ": " + merchantLine(learn.other))}">${esc(costText(learn.other.price, learn.other.costs, true))}</span>`
+        : `<span class="sub" title="${esc(teach + ": no auction or merchant price known")}">no price</span>`
+      : `<span title="${esc(teach + ": " + (learn.where === "favor" ? favorTip(learn) + ", about " + (money(learn.price) || "0c") : (learn.where === "merchant" ? "from a merchant" : "at the auction house" + (learn.market ? " (≈ TradeSkillMaster)" : "")) + " for " + money(learn.price)) +
+          (learn.crafts != null ? ". Pays for itself after " + learn.crafts + (learn.crafts === 1 ? " craft" : " crafts") + " at " + money(learn.each) + " profit each, all materials bought." : ". A craft makes no profit with all materials bought, so it never pays for itself."))}">${learn.where === "favor" ? esc(costText(learn.merchant.price, learn.merchant.costs, true)) + " ≈ " : learn.market && learn.where !== "merchant" ? "≈ " : ""}${esc(money(learn.price) || "0c")}</span>` +
+        `<div class="sub">${learn.crafts != null ? "even after " + learn.crafts : "never even"}</div>`) + srcHtml;
+    return `<tr><td>${product}</td><td class="num">${price}</td><td class="num sep">${buyAll}</td><td class="num">${buyProfit}</td><td class="num sep">${goesHtml(m)}</td><td class="num">${cost}</td><td class="num">${profit}</td><td class="num">${gain}</td><td class="num sep">${recipeCell}</td><td class="sep"><div class="uses">${chips}</div></td></tr>`;
   }).join("");
   $("craft-none").hidden = rows.length > 0;
   $("craft-none").textContent = !all.length ? "No recipe of these characters makes an item from their materials." : "No recipe fits these filters.";
@@ -2523,35 +2684,171 @@ function sortRows(rows) {
 
 // ---------- render ----------
 // Auction column: what all of this item would bring at the lowest price Auctionator saw.
+// Umbral Market's page of an item: prices and their history at the auction house of the character shown. The address
+// needs only the ID (the site adds the name). Its "set" is the rule set (its /api/forever/houses: A PvP, B PvE,
+// D Roleplay, E Roleplay PvP), "faction" horde, alliance or neutral (the goblins' house). Rule set and region come
+// from the scan (addon 0.9.8, C_GameRules as Auctionator reads it), else from the TradeSkillMaster house in Settings
+// ("eu/normal-horde"), else PvE in EU; the faction from the scan, else neutral.
+const UMBRAL_SETS = { pvp: "A", normal: "B", rp: "D", rppvp: "E" };
+function umbralUrl(id) {
+  const c = (state.db && state.db.chars[state.charKey]) || {};
+  const house = ((state.market && state.market.house) || "").split("/");
+  const region = c.region || house[0] || "eu";
+  const set = UMBRAL_SETS[c.ruleset || (house[1] || "").split("-")[0]] || "B";
+  const faction = /^(horde|alliance)$/i.test(c.faction || "") ? c.faction.toLowerCase() : "neutral";
+  return `https://umbralmarket.com/forever/item/${id}?region=${encodeURIComponent(region)}&set=${set}&faction=${faction}`;
+}
 function auctionHtml(row, c) {
   const it = row.it, n = row.inBags + row.inBank;
   if (it.bound) return "";      // soulbound items cannot be auctioned
-  if (!it.auction) return `<span class="sub">${c.auctionator ? "no price" : ""}</span>`;
-  return n > 1 ? `<span title="For all ${n}">${esc(money(row.auction))}</span><div class="sub" title="For one">@ ${esc(money(it.auction))}</div>` : esc(money(it.auction));
+  const arrow = `<a class="market" href="${umbralUrl(row.id)}" target="_blank" rel="noopener" title="Open on Umbral Market: prices and their history" aria-label="${esc(it.name)} on Umbral Market">↗</a>`;
+  const price = !it.auction ? `<span class="sub">${c.auctionator ? "no price" : ""}</span>`
+    : n > 1 ? `<span title="For all ${n}">${esc(money(row.auction))}</span><div class="sub" title="For one">@ ${esc(money(it.auction))}</div>`
+    : esc(money(it.auction));
+  return `<div class="auc">${arrow}<div>${price}</div></div>`;
 }
 // One button per decision. The chosen one is pressed; pressing it again clears the decision.
 const DECISION_ICONS = {
   keep: `<path d="M5 3h8v12.5l-4-3-4 3z"/>`,                                                                                // bookmark
   forever: `<rect x="4" y="8" width="10" height="7.5" rx="1.5"/><path d="M6.5 8V6a2.5 2.5 0 0 1 5 0v2"/>`,                   // padlock
   auction: `<ellipse cx="9" cy="5" rx="5" ry="2.2"/><path d="M4 5v4c0 1.2 2.2 2.2 5 2.2s5-1 5-2.2V5M4 9v4c0 1.2 2.2 2.2 5 2.2s5-1 5-2.2V9"/>`, // coins
-  toss: `<path d="M3.5 5h11M7 5V3.5h4V5M5 5l.7 10.5h6.6L13 5M7.7 8v4.5M10.3 8v4.5"/>`,                                        // bin
+  toss: `<path d="M3 7l1.5-4h9L15 7zM3 7c0 1.1.9 2 2 2s2-.9 2-2c0 1.1.9 2 2 2s2-.9 2-2c0 1.1.9 2 2 2s2-.9 2-2M4.5 9v6.5h9V9M7.5 15.5V12h3v3.5"/>`, // shop: sold to a merchant
+  destroy: `<path d="M3.5 5h11M7 5V3.5h4V5M5 5l.7 10.5h6.6L13 5M7.7 8v4.5M10.3 8v4.5"/>`,                                     // bin: nobody pays for it
   twink: `<rect x="2.5" y="4.5" width="13" height="9" rx="1.5"/><path d="M3 5.5l6 4.5 6-4.5"/>`,                             // letter
+  craft: `<path d="M10.5 2.5l5 5-2 2-5-5zM9.5 5.5L3 12l3 3 6.5-6.5M2.5 15.5l1.5-1.5"/>`,                                    // hammer
+  sell: `<circle cx="9" cy="9" r="7"/><path d="M11.3 6.6c-.4-.8-1.3-1.3-2.3-1.3-1.3 0-2.3.7-2.3 1.7 0 2.4 4.7 1.2 4.7 3.7 0 1.1-1 1.9-2.4 1.9-1.1 0-2-.5-2.4-1.4M9 4v10"/>`, // coin with a money sign
 };
-const DECISION_HINTS = { keep: "Keep for now", forever: "Keep forever (hidden from the list)", auction: "Sell at the auction house", toss: "Toss (sold by itself at the next merchant)", twink: "Send to a twink" };
+const DECISION_HINTS = { keep: "Keep for now", forever: "Keep forever (hidden from the list)", auction: "Sell at the auction house", toss: "Sell to a merchant (sold by itself at the next merchant)", destroy: "Destroy: nobody pays for it (named at the next merchant, to destroy by hand)", twink: "Send to a twink" };
+// The player only decides to get rid of something ("Sell"); the board picks Auction or Toss by the prices
+// (the helper's sale_quote()), and changes it when the prices change.
+const CHOICES = [["forever", "Keep forever"], ["keep", "Keep"], ["sell", "Sell"], ["twink", "Twink"], ["craft", "Craft"]];
+DECISION_HINTS.craft = "Make something of it, to use or to sell";
+DECISION_HINTS.sell = "Get rid of it: the board picks the auction house or a merchant, whichever pays";
+const choiceOf = d => d === "auction" || d === "toss" ? "sell" : d;
 function decisionButtons(it, nt, id) {
-  const auto = nt.a === "auto" && nt.d;
-  const hint = v => nt.d === v && auto ? "Recommended: " + ((state.reasons[state.charKey] || {})[id] || DECISION_HINTS[v]) + ". Click to clear it, or pick another decision; the board then leaves this item alone."
-    : nt.d === v ? DECISION_HINTS[v] + ". Click to clear it and let the board recommend again." : DECISION_HINTS[v];
-  return `<div class="decide${auto ? " auto" : ""}" role="group" aria-label="Decision for ${esc(it.name)}">` + DECISIONS.filter(([v]) => v).map(([v, l]) =>
-    `<button type="button" data-dec="${v}" aria-pressed="${nt.d === v}" aria-label="${l}${nt.d === v && auto ? " (recommended)" : ""}" title="${esc(hint(v))}"><svg viewBox="0 0 18 18" aria-hidden="true">${DECISION_ICONS[v]}</svg></button>`).join("") + `</div>`;
+  const auto = nt.a === "auto" && nt.d, on = choiceOf(nt.d);
+  const hint = v => on === v && auto ? "Recommended: " + ((state.reasons[state.charKey] || {})[id] || DECISION_HINTS[v]) + ". Click to clear it, or pick another decision; the board then leaves this item alone."
+    : on === v ? DECISION_HINTS[v] + ". Click to clear it and let the board recommend again." : DECISION_HINTS[v];
+  return `<div class="decide${auto ? " auto" : ""}" role="group" aria-label="Decision for ${esc(it.name)}">` + CHOICES.map(([v, l]) =>
+    `<button type="button" data-dec="${v}" aria-pressed="${on === v}" aria-label="${l}${on === v && auto ? " (recommended)" : ""}" title="${esc(hint(v))}"><svg viewBox="0 0 18 18" aria-hidden="true">${DECISION_ICONS[v]}</svg><span>${l}</span></button>`).join("") + `</div>`;
 }
-// Under Keep and Twink: how many, and what becomes of the rest. Changing the amount makes the decision the player's.
+// Where "Sell" goes until the helper has looked (within seconds, with TradeSkillMaster's prices too): the same
+// rule on the bag scan's prices.
+function sellRoute(it) {
+  const merchant = it.hasNoValue ? 0 : it.sell || 0, net = (it.auction || 0) * (1 - AUCTION_CUT);
+  return it.auction && net >= merchant + Math.max(10, merchant * .2) ? "auction" : "toss";
+}
+// How a decision is shown: "toss" (stored so for the addon, which sells such stacks at a merchant) is "Merchant",
+// or "Destroy" for an item no merchant buys.
+const noValue = it => !!(it && (it.hasNoValue || !it.sell));
+const shownAs = (d, it) => d === "toss" && noValue(it) ? "destroy" : d;
+const shownLabel = (d, it) => shownAs(d, it) === "destroy" ? "Destroy" : (DECISIONS.find(([v]) => v === d) || [])[1];
+// In the decision dialog, for Keep and Twink: how many. Changing the amount makes the decision the player's.
 function amountField(id, it, nt, have) {
-  const rest = { auction: "Auction", toss: "Toss" }[nt.s];
-  const over = nt.k && have > +nt.k;
-  return `<div class="amount"><input type="number" min="0" step="1" data-role="amount" value="${esc(nt.k || "")}" placeholder="all"
-    title="How many to ${nt.d === "twink" ? "send" : "keep"}; empty: all" aria-label="How many of ${esc(it.name)} to ${nt.d === "twink" ? "send" : "keep"}">
-    <span class="sub">of ${have}</span></div>${rest ? `<div class="sub">rest: ${over ? `<b>${rest}</b> ${have - nt.k}` : rest}</div>` : ""}`;
+  return `<span class="amount"><input type="number" id="decide-k" min="1" step="1" data-role="amount" value="${esc(nt.k || "")}" placeholder="all"
+    title="How many to ${nt.d === "twink" ? "send" : "keep"}; empty: all"><span class="sub">of ${have}${nt.k !== undefined && nt.k !== "" && +nt.k > have
+      ? ` carried: all ${nt.d === "twink" ? "sent" : "kept"}, ${nt.k - have} short` : ""}</span></span>`;
+}
+// What becomes of the rest beyond the amount: [where, how many] or null.
+function restOf(nt, have) {
+  return nt.k !== undefined && nt.k !== "" && (nt.d === "keep" || nt.d === "twink") && nt.s && have > +nt.k ? [nt.s, have - nt.k] : null;
+}
+const REST_WHERE = { auction: "at the auction house", toss: "to a merchant" };
+// On a "who can make it" chip, whose colour is the skill-up colour: a check where the recipe is learned, a question
+// mark where it is not; nothing where the profession window was never read.
+// learn and rank: a recipe not learned whose learn skill is above the character's skill gets the points still missing ("+25").
+function knownIcon(learned, learn, rank) {
+  if (learned !== true && learn > rank)
+    return `<span class="learnat">+${learn - (rank || 0)}</span>`;
+  return learned === true ? `<svg class="known" viewBox="0 0 12 12" role="img" aria-label="learned"><path d="M2.5 6.5l2.3 2.3 4.7-5"/></svg>`
+    : learned === false ? `<svg class="known ask" viewBox="0 0 12 12" role="img" aria-label="not learned"><circle cx="6" cy="6" r="5.2"/><path d="M4.5 4.7c.2-.9.8-1.4 1.6-1.4.9 0 1.6.6 1.6 1.4 0 1.2-1.7 1.3-1.7 2.5"/><circle class="dot" cx="6" cy="8.9" r=".6"/></svg>` : "";
+}
+// The recipes that use an item and make something, for the Craft dropdown: those the character shown knows first,
+// then those it could learn (its skill reaches the learn skill), then the rest. [{id, product, prof, known, learn}]
+function craftRecipes(id) {
+  const c = state.db.chars[state.charKey] || {}, learned = new Set(), scanned = new Set();
+  for (const book of Object.values(c.recipes || {})) for (const r of list(book.list)) { scanned.add(String(r.id)); if (r.learned !== false) learned.add(String(r.id)); }
+  const names = (state.recipeInfo && state.recipeInfo.skills) || SKILL_NAMES;
+  const rank = prof => { const s = list(c.skills).find(s => s.name === prof); return s ? s.rank : null; };
+  return list(((state.recipeList || {})[id] || {}).recipes).filter(r => r.makes).map(r => {
+    const prof = names[r.skill] || "", known = learned.has(String(r.id)), have = rank(prof);
+    const product = ((state.itemInfo || {})[r.makes] || [])[0] || r.name;
+    return { id: String(r.id), product, prof, known, learn: r.learn, can: !known && have != null && (!r.learn || r.learn <= have) };
+  }).sort((a, b) => b.known - a.known || b.can - a.can || a.product.localeCompare(b.product));
+}
+function craftLabel(nt, id) {
+  const r = craftRecipes(id).find(r => r.id === String(nt.c));
+  return r ? r.product : nt.c ? "recipe " + nt.c : "Which recipe?";
+}
+// The board's Decision cell: the decision taken in one line (the twink and the amount with it, the rest beside it).
+function decisionChip(row, it, nt) {
+  const have = row.inBags + row.inBank, label = shownLabel(nt.d, it), look = shownAs(nt.d, it);
+  const auto = nt.a === "auto" && nt.d, rest = restOf(nt, have);
+  if (!nt.d) return `<button type="button" class="dchip none" data-role="decide" title="Decide what to do with ${esc(it.name)}"><span>Decide</span></button>`;
+  // An amount only when it leaves some over; one at or above what is carried means all of it.
+  const amount = nt.k !== undefined && nt.k !== "" && (nt.d === "keep" || nt.d === "twink") && +nt.k < have ? `${nt.k}/${have}` : "";
+  const wanted = nt.k !== undefined && nt.k !== "" && +nt.k > have && (nt.d === "keep" || nt.d === "twink") ? ` (${nt.k} wanted, ${nt.k - have} missing)` : "";
+  const text = nt.d === "twink" ? [nt.t || "Which twink?", amount].filter(Boolean).join(" · ")
+    : nt.d === "craft" ? craftLabel(nt, row.id) : [label, amount].filter(Boolean).join(" ");
+  const verb = nt.d === "craft" ? `Make ${craftLabel(nt, row.id)} of it` : nt.d === "twink" ? `Send ${amount ? nt.k + " of " + have : "all"} to ${nt.t || "a twink not chosen yet"}`
+    : nt.d === "keep" && amount ? `Keep ${nt.k} of ${have}` : nt.d === "keep" ? `Keep all ${have}` : label;
+  const reason = (state.reasons[state.charKey] || {})[row.id];
+  const why = auto ? "Recommended: " + (reason || DECISION_HINTS[look]) : choiceOf(nt.d) === "sell" && reason ? "Your decision to sell; " + reason : "";
+  const tip = [verb + wanted + (rest ? `; sell the other ${rest[1]} ${REST_WHERE[rest[0]]}` : ""), why, "Click to change."].filter(Boolean).join("\n");
+  return `<button type="button" class="dchip ${look}${auto ? " auto" : ""}" data-role="decide" title="${esc(tip)}" aria-label="${esc(label + ": " + verb)}">` +
+    `<svg viewBox="0 0 18 18" aria-hidden="true">${DECISION_ICONS[look]}</svg><span>${esc(text)}</span></button>` +
+    (rest ? `<span class="rest ${rest[0]}" title="Sell ${rest[1]} ${REST_WHERE[rest[0]]}"><svg viewBox="0 0 18 18" aria-hidden="true">${DECISION_ICONS[rest[0]]}</svg>${rest[1]}</span>` : "");
+}
+// The decision dialog of one item: the decision buttons, and for Twink and Keep the character and the amount.
+let decideFor = null, decideAt = null;
+function openDecide(id, anchor) {
+  decideFor = String(id);
+  decideAt = anchor ? anchor.getBoundingClientRect() : null;
+  renderDecide();
+  $("decide").showModal();
+  placeDecide();
+  const on = $("decide-buttons").querySelector("button[aria-pressed=true]") || $("decide-buttons").querySelector("button");
+  if (on) on.focus();
+}
+// Below the chip, its right edge under the chip's, or above it when there is no room below; always on screen.
+function placeDecide() {
+  const d = $("decide");
+  if (!d.open) return;
+  if (!decideAt) { d.style.left = d.style.top = ""; return; }
+  const w = d.offsetWidth, h = d.offsetHeight, gap = 6, edge = 8;
+  const left = Math.min(Math.max(edge, decideAt.right - w), innerWidth - w - edge);
+  const below = decideAt.bottom + gap, above = decideAt.top - gap - h;
+  const top = below + h <= innerHeight - edge || above < edge ? Math.min(below, innerHeight - h - edge) : above;
+  d.style.left = left + "px";
+  d.style.top = Math.max(edge, top) + "px";
+}
+function renderDecide() {
+  const row = buildRows().find(r => String(r.id) === decideFor);
+  if (!row) { $("decide").close(); return; }
+  const it = row.it, nt = note(row.id), have = row.inBags + row.inBank, rest = restOf(nt, have);
+  $("decide-title").textContent = it.name;
+  $("decide-have").textContent = `${have} carried (bags ${row.inBags}, bank ${row.inBank})`;
+  $("decide-buttons").innerHTML = decisionButtons(it, nt, row.id);
+  const on = DECISIONS.find(([v]) => v && v === nt.d), why = (state.reasons[state.charKey] || {})[row.id];
+  $("decide-hint").textContent = !nt.d ? "Undecided."
+    : nt.a === "auto" ? "Recommended: " + (why || DECISION_HINTS[nt.d])
+    : choiceOf(nt.d) === "sell" ? `Sell, your decision. The board says ${nt.d === "auction" ? "auction house" : noValue(it) ? "destroy, nobody pays for it" : "merchant"}${why ? ": " + why : ""}.`
+    : on[1] + ", your decision.";
+  $("decide-twink").hidden = nt.d !== "twink";
+  $("decide-twink-box").innerHTML = nt.d === "twink" ? twinkSelect(row.id, it, nt) : "";
+  $("decide-recipe").hidden = nt.d !== "craft";
+  $("decide-recipe-box").innerHTML = nt.d === "craft" ? recipeSelect(row.id, nt) : "";
+  $("decide-amount").hidden = nt.d !== "keep" && nt.d !== "twink";
+  $("decide-amount-box").innerHTML = !$("decide-amount").hidden ? amountField(row.id, it, nt, have) : "";
+  $("decide-rest").textContent = rest ? `The other ${rest[1]}: sell ${REST_WHERE[rest[0]]}.` : nt.s && !$("decide-amount").hidden ? (nt.k !== undefined && nt.k !== "" ? `Nothing to sell; above ${nt.k}: sell ${REST_WHERE[nt.s]}.` : `Beyond the amount: sell ${REST_WHERE[nt.s]}.`) : "";
+  placeDecide();
+}
+// The dropdown of a "Craft" decision: which recipe the item is made into.
+function recipeSelect(id, nt) {
+  const all = craftRecipes(id), tag = r => r.known ? "known" : r.can ? "learnable" + (r.learn ? " at " + r.learn : "") : r.learn ? "learn at " + r.learn : "not learned";
+  if (!all.length) return `<span class="sub">No recipe uses it.</span>`;
+  return `<select id="decide-c" data-role="recipe"><option value="">Which recipe?</option>` + all.map(r =>
+    `<option value="${esc(r.id)}" ${r.id === String(nt.c || "") ? "selected" : ""}>${esc(r.product)} · ${esc(r.prof)} · ${tag(r)}</option>`).join("") + `</select>`;
 }
 // The dropdown under a "Twink" decision: which character the item goes to.
 function twinkSelect(id, it, nt) {
@@ -2631,7 +2928,7 @@ function render() {
       <td class="num">${many ? `<span title="For all ${row.inBags + row.inBank}">${esc(money(row.value))}</span><div class="sub" title="For one">@ ${esc(money(it.sell))}</div>` : esc(money(it.sell || 0)) || '<span class="sub">no value</span>'}</td>
       <td class="num">${auctionHtml(row, c)}</td>
       ${questCell(row)}${cols.map(col => profCell(row, col)).join("")}${crateData ? crateCell(row, crateData) : ""}
-      <td>${decisionButtons(it, nt, row.id)}${nt.d === "twink" ? twinkSelect(row.id, it, nt) : ""}${nt.d === "keep" || nt.d === "twink" ? amountField(row.id, it, nt, row.inBags + row.inBank) : ""}</td>
+      <td class="decision">${decisionChip(row, it, nt)}</td>
       <td class="notes">${notesCell(nt, it)}</td>
     </tr>`;
   }).join("") || `<tr><td colspan="${13 + cols.length + (crateData ? 1 : 0)}" class="none">Nothing matches these filters.</td></tr>`;
@@ -2801,15 +3098,23 @@ function sortByProf(e) {
 $("rows").closest("table").tHead.addEventListener("click", sortByProf);
 $("rows").closest("table").tHead.addEventListener("keydown", sortByProf);
 $("rows").addEventListener("click", e => {
-  const btn = e.target.closest("button[data-dec]"), tr = btn && btn.closest("tr[data-id]");
-  if (!tr) return;
-  const id = tr.dataset.id, dec = btn.getAttribute("aria-pressed") === "true" ? "" : btn.dataset.dec;
+  const btn = e.target.closest("button[data-role=decide]"), tr = btn && btn.closest("tr[data-id]");
+  if (tr) openDecide(tr.dataset.id, btn);
+});
+$("decide-buttons").addEventListener("click", e => {
+  const btn = e.target.closest("button[data-dec]");
+  if (!btn || decideFor == null) return;
+  const id = decideFor, pick = btn.getAttribute("aria-pressed") === "true" ? "" : btn.dataset.dec;
+  const row = pick === "sell" && buildRows().find(r => String(r.id) === id);
+  const dec = pick === "sell" ? (row ? sellRoute(row.it) : "auction") : pick;
   // "Twink" starts with the character whose professions use the item; any other decision has no target.
   const best = dec === "twink" ? twinkFor(id) : null;
   // Clearing a recommendation switches it off for this item; clearing an own decision hands the item back to the rules.
-  setNote(id, { d: dec, t: best ? best.key : "", a: !dec && note(id).a === "auto" ? "off" : "" });
-  render();     // counts, filters and the twink dropdown follow the decision
-  const again = document.querySelector(`tr[data-id="${id}"] button[data-dec="${btn.dataset.dec}"]`);
+  const recipe = dec === "craft" ? (craftRecipes(id)[0] || {}).id || "" : "";
+  setNote(id, { d: dec, t: best ? best.key : "", c: recipe, a: !dec && note(id).a === "auto" ? "off" : "" });
+  render();     // counts and filters follow the decision
+  renderDecide();
+  const again = $("decide-buttons").querySelector(`button[data-dec="${pick || btn.dataset.dec}"]`);
   if (again) again.focus();
 });
 $("rows").addEventListener("click", e => {
@@ -2887,20 +3192,28 @@ $("rows").addEventListener("click", e => {
   const row = tr && buildRows().find(r => String(r.id) === tr.dataset.id);
   if (row) showQuests(row);
 });
-$("rows").addEventListener("change", e => {
-  const tr = e.target.closest("tr[data-id]");
-  if (tr && e.target.dataset.role === "amount") {
-    const v = e.target.value.trim(), n = Math.floor(+v);
-    setNote(tr.dataset.id, { k: v === "" || !(n >= 0) ? "" : String(n), a: "" });    // the player's amount: the decision is theirs now
-    render();
-    return;
-  }
-  if (!tr || e.target.dataset.role !== "twink") return;
-  setNote(tr.dataset.id, { t: e.target.value, a: "" });      // a recommended twink that was changed is the player's own
+$("decide").addEventListener("change", e => {
+  const id = decideFor, role = e.target.dataset.role;
+  if (id == null || (role !== "amount" && role !== "twink" && role !== "recipe")) return;
+  if (role === "amount") {
+    const v = e.target.value.trim(), n = Math.floor(+v), row = buildRows().find(r => String(r.id) === id);
+    if (v !== "" && n <= 0 && row) setNote(id, { d: sellRoute(row.it), t: "", k: "", s: "", a: "" });     // keeping none is selling all
+    else setNote(id, { k: v === "" || !(n >= 0) ? "" : String(n), a: "" });    // the player's amount: the decision is theirs now
+  } else if (role === "recipe") setNote(id, { c: e.target.value, a: "" });     // a recipe picked by the player makes the decision theirs
+  else setNote(id, { t: e.target.value, a: "" });      // a recommended twink that was changed is the player's own
   render();
-  const again = document.querySelector(`tr[data-id="${tr.dataset.id}"] select[data-role="twink"]`);
+  renderDecide();
+  const again = $("decide").querySelector(`[data-role="${role}"]`);
   if (again) again.focus();
 });
+$("decide").addEventListener("mousedown", e => {     // a click beside the popover closes it, as on its backdrop
+  const r = $("decide").getBoundingClientRect();
+  if (e.target === $("decide") && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) $("decide").close();
+});
+$("decide").addEventListener("keydown", e => {
+  if (e.key === "Enter" && e.target.dataset.role === "amount") { e.preventDefault(); e.target.dispatchEvent(new Event("change", { bubbles: true })); $("decide").close(); }
+});
+$("decide-close").onclick = () => { const k = $("decide-k"); if (k && document.activeElement === k) k.blur(); $("decide").close(); };
 $("rows").addEventListener("click", e => {
   const btn = e.target.closest("button[data-role=remark]"), tr = btn && btn.closest("tr[data-id]");
   if (tr) openRemark(tr.dataset.id);

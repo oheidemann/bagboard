@@ -100,7 +100,9 @@ C_Container = {
   end,
 }
 C_Bank = { FetchPurchasedBankTabIDs = function() return { 5 } end }
-Enum = { TooltipDataType = { Item = 0 }, BankType = { Character = 0, Account = 2 } }
+Enum = { TooltipDataType = { Item = 0 }, BankType = { Character = 0, Account = 2 }, GameRule = { PvPRuleset = 1, RPRuleset = 2, HardcoreRuleset = 3 } }
+C_GameRules = { IsGameRuleActive = function(rule) return rule == 1 end }      -- a PvP realm
+function GetCurrentRegionName() return "EU" end
 
 LOG = { [888] = true, [1489] = true }
 DONE = { [870] = true }
@@ -147,7 +149,18 @@ LibQuestieDB = {
     requiredRaces = function(id) return QUESTS[id] and QUESTS[id].races end,
     requiredClasses = function(id) error("simulated failure inside QuestieDB") end,
   },
-  Item = { startQuest = function() return nil end, relatedQuests = function(id) if id == 2449 then return { 870 } end end },
+  Item = { startQuest = function() return nil end, relatedQuests = function(id) if id == 2449 then return { 870 } end end,
+    -- recipe items: 13947 sold by two NPCs, 13948 dropped by many and a quest reward, 13949 nowhere
+    vendors = function(id) if id == 13947 then return { 248201, 0 } end end,
+    npcDrops = function(id) if id == 13948 then return { 1, 2, 3, 4 } end end,
+    objectDrops = function(id) return nil end,
+    questRewards = function(id) if id == 13948 then return { 7652 } end end },
+  Npc = {
+    name = function(id) return ({ [248201] = "Pawani" })[id] end,
+    subName = function(id) return ({ [248201] = "Lederverarbeitungsbedarf" })[id] end,
+    zoneID = function(id) return ({ [248201] = 14 })[id] end,
+    friendlyToFaction = function(id) return "H" end,
+  },
   Enum = { raceMaskById = { [6] = 32 }, classKeys = { SHAMAN = 64 } },
 }
 
@@ -212,6 +225,9 @@ Auctionator = { API = { v1 = {
 } } }
 BagBoardNotes = type(BagBoardNotes) == "table" and BagBoardNotes or {}
 BagBoardNotes.priceIDs = BagBoardNotes.priceIDs or { 2589, 2592, 4306, 2996 }
+BagBoardNotes.recipeItems = BagBoardNotes.recipeItems or { 13947, 13948, 13949 }
+C_Map = C_Map or {}
+C_Map.GetAreaInfo = function(id) return ({ [14] = "Durotar" })[id] end
 ''')
 src = open(addon_path, encoding="utf-8").read()
 lua.execute("local chunk = assert(loadstring(..., 'BagBoard.lua')); chunk('BagBoard', {})", src)
@@ -225,6 +241,12 @@ do
     and P.p[2589] == nil and P.age[2592] == 3 and P.n == 3 and P.v[2592] == 0.8 and P.v[4306] == nil and BagBoardDB.chars[BagBoardDB.lastChar].prices == nil
   print("auction prices of the price list: " .. (ok and "ok" or "FAILED"))
   if not ok then error("auction prices") end
+  local S = BagBoardDB.recipeSources
+  ok = type(S) == "table" and S.n == 2 and S.items[13947].v[1] == 248201 and #S.items[13947].v == 1 and S.items[13948].d == 4
+    and S.items[13948].dn == nil and S.items[13948].q[1] == 7652 and S.quests[7652] == "Spende: Seidenstoff" and S.items[13949] == nil
+    and S.npcs[248201].name == "Pawani" and S.npcs[248201].zone == "Durotar" and S.npcs[248201].side == "H"
+  print("recipe sources from Questie: " .. (ok and "ok" or "FAILED"))
+  if not ok then error("recipe sources") end
 end
 fire("BANKFRAME_OPENED"); runTimers(3)
 fire("BANKFRAME_CLOSED")
@@ -245,6 +267,7 @@ BagBoardNotes.chars[key] = BagBoardNotes.chars[key] or {}
 BagBoardNotes.chars[key][4306] = { d = "keep" }
 BagBoardNotes.chars[key][2589] = nil
 local function expect(what, ok) print("sell guard, " .. what .. ": " .. (ok and "ok" or "FAILED")); if not ok then error("sell guard: " .. what) end end
+expect("rule set and region scanned", BagBoardDB.chars[key].ruleset == "pvp" and BagBoardDB.chars[key].region == "eu")
 BUYBACK[1] = { id = 4306, count = 3 }       -- sold at an earlier merchant: must be left alone
 fire("MERCHANT_SHOW")
 expect("old buyback entry untouched", #BUYBACK == 1 and #POPUPS == 0)
@@ -301,6 +324,12 @@ local link = "|cffffffff|Hitem:2589::::|h[Leinenstoff]|h|r"
 SlashCmdList["BAGBOARD"]("toss " .. link)
 local edits = BagBoardDB.edits[key]
 expect("/bb toss [link] stored", edits[2589] and edits[2589].d == "toss" and type(edits[2589].at) == "number")
+-- /bb sell picks the place: the auction house when it pays clearly more (mock: a price for even IDs), else a merchant.
+SlashCmdList["BAGBOARD"]("sell |cffffffff|Hitem:4306::::|h[Seidenstoff]|h|r")
+expect("/bb sell with an auction price: auction", edits[4306] and edits[4306].d == "auction")
+SlashCmdList["BAGBOARD"]("sell |cffffffff|Hitem:2449::::|h[Erdwurzel]|h|r")
+expect("/bb sell without an auction price: toss", edits[2449] and edits[2449].d == "toss")
+edits[4306], edits[2449] = nil, nil
 -- Items marked Toss are sold when a merchant opens; /bb autosell switches that off.
 USED = nil; fire("MERCHANT_SHOW")
 expect("item changed to Toss in game is sold when the merchant opens", USED == "1/6" and BAGS[1][6] == false and BUYBACK[#BUYBACK].id == 2589 and BUYBACK[#BUYBACK].count == 20 and #POPUPS == 0)
@@ -360,7 +389,17 @@ expect("/bb clear for the item under the mouse", edits[4306] and edits[4306].d =
 lines = {}
 HOOKS[1](tip, { id = 4306 }); HOOKS[1](tip, { id = 2589 })
 print("tooltip lines after changes: " .. table.concat(lines, " || "))
-expect("tooltips follow the changes", #lines == 1 and lines[1] == "BagBoard: Toss")
+expect("tooltips follow the changes", #lines == 1 and lines[1] == "BagBoard: Merchant")
+lines = {}
+BagBoardNotes.chars[key][5075] = { d = "toss" }      -- no merchant buys it
+HOOKS[1](tip, { id = 5075 })
+BagBoardNotes.chars[key][5075] = nil
+expect("an item nobody buys reads Destroy", lines[1] == "BagBoard: Destroy")
+lines = {}
+BagBoardNotes.chars[key][5075] = { d = "craft", c = "Schattenöl" }
+HOOKS[1](tip, { id = 5075 })
+BagBoardNotes.chars[key][5075] = nil
+expect("a Craft item names its product", lines[1] == "BagBoard: Craft Schattenöl")
 MENU = nil
 MenuUtil = { CreateContextMenu = function(owner, build)
   MENU = {}
@@ -369,8 +408,8 @@ MenuUtil = { CreateContextMenu = function(owner, build)
 end }
 function IsAltKeyDown() return true end
 MODCLICK(link)
-expect("Alt+click opens the menu with Toss selected", MENU and #MENU == 6 and MENU[4].text == "Toss" and MENU[4].on and not MENU[1].on)
-MENU[5].pick()
+expect("Alt+click opens the menu with Sell selected for Toss", MENU and #MENU == 5 and MENU[3].text:find("^Sell") and MENU[3].on and not MENU[1].on)
+MENU[4].pick()
 expect("menu sets Twink", edits[2589].d == "twink")
 function IsAltKeyDown() return false end
 MENU = nil; MODCLICK(link)
@@ -397,6 +436,27 @@ function GetQuestID() return 123 end
 function GetTitleText() return "Die Tore Ahn'Qirajs" end
 fire("QUEST_PROGRESS")
 expect("other quests not noted", BagBoardDB.writCustomers[123] == nil)
+-- A merchant's stock: a recipe for 30 Merchant's Favor with a reputation requirement, a reagent for gold.
+ITEM_REQ_REPUTATION = "Benötigt %s - %s"
+function UnitGUID(unit) if unit == "npc" then return "Creature-0-5250-1-17-248201-0000ABCDEF" end end
+function UnitName(unit) if unit == "npc" then return "Pawani" end return realUnitName(unit) end
+function GetRealZoneText() return "Durotar" end
+local STOCK = { { 13947, 0, 1, { { 3402, 30, "Händlergunst" } } }, { 3371, 20, 5, nil } }
+function GetMerchantNumItems() return #STOCK end
+function GetMerchantItemID(i) return STOCK[i] and STOCK[i][1] end
+C_MerchantFrame = { GetItemInfo = function(i) return { price = STOCK[i][2], stackCount = STOCK[i][3] } end }
+function GetMerchantItemCostInfo(i) return STOCK[i][4] and #STOCK[i][4] or 0 end
+function GetMerchantItemCostItem(i, k) local c = STOCK[i][4][k]; return 1, c[2], "|cffffffff|Hcurrency:" .. c[1] .. ":0|h[" .. c[3] .. "]|h|r", c[3] end
+C_Item.GetItemInfoInstant = function(id) return id, "", "", "", 1, id == 13947 and 9 or 7, 0 end
+C_TooltipInfo = C_TooltipInfo or {}
+C_TooltipInfo.GetMerchantItem = function(i) return { lines = { { leftText = "Muster: Etwas" }, { leftText = "Benötigt Versorgung und Logistik Durotar - Wohlwollend" } } } end
+fire("MERCHANT_SHOW"); runTimers(3)
+local M = BagBoardDB.merchants and BagBoardDB.merchants[248201]
+expect("merchant stock recorded", M and M.name == "Pawani" and M.zone == "Durotar" and M.items[13947].p == 0
+  and M.items[13947].c[1][1] == 3402 and M.items[13947].c[1][3] == 30 and M.items[13947].rep[1] == "Versorgung und Logistik Durotar"
+  and M.items[13947].rep[2] == "Wohlwollend" and M.items[3371].p == 20 and M.items[3371].n == 5 and M.items[3371].rep == nil
+  and BagBoardDB.currencies[3402] == "Händlergunst")
+fire("MERCHANT_CLOSED")
 UnitName = realUnitName
 -- Talents as Forever 1.60 has them: the classic functions answer with one tab and no points, the talents are
 -- nodes of one trait tree per spec group, the three classic trees side by side (columns 600 apart, 1800 between

@@ -357,6 +357,168 @@ local function scanPrices()
   C.prices = nil      -- where version 0.9.0 kept them, per character
 end
 
+---------------------------------------------------------------------------
+-- Where recipe items come from (QuestieDB) and what merchants sell (merchant window)
+---------------------------------------------------------------------------
+
+-- From Questie's database, for each item that teaches a recipe (BagBoardNotes.recipeItems, from the helper's recipe
+-- list): the NPCs that sell it, the NPCs and objects that drop it, the quests that reward it. Account-wide, rebuilt
+-- at every login in small batches: DB.recipeSources = { at, n, items = { [itemID] = { v = {npcID, ...},
+-- d = number of NPCs that drop it, dn = {npcID, ...} (only when three or fewer), o = number of objects, q = {questID, ...} } },
+-- npcs = { [npcID] = { name, sub, zone, side } }, quests = { [questID] = name } }. No prices: Questie has none.
+local SOURCE_BATCH = 100
+local function idList(v)
+  if type(v) ~= "table" then return nil end
+  local out = {}
+  for _, x in ipairs(v) do
+    if type(x) == "number" and x > 0 then out[#out + 1] = x end
+  end
+  return #out > 0 and out or nil
+end
+local function areaName(id)
+  if type(id) ~= "number" or id <= 0 or not C_Map then return nil end
+  local name = plain(try(C_Map.GetAreaInfo, id))
+  return type(name) == "string" and name ~= "" and name or nil
+end
+local function scanRecipeSources()
+  local lib, all = questieDB(), _G.BagBoardNotes
+  local ids = type(all) == "table" and type(all.recipeItems) == "table" and all.recipeItems
+  if not (lib and ids and type(lib.Npc) == "table") then return end
+  local items, npcs, quests, n, pos = {}, {}, {}, 0, 1
+  local function noteNpc(id)
+    if npcs[id] then return end
+    local side = plain(try(lib.Npc.friendlyToFaction, id))
+    npcs[id] = { name = plain(try(lib.Npc.name, id)), sub = plain(try(lib.Npc.subName, id)),
+                 zone = areaName(plain(try(lib.Npc.zoneID, id))), side = type(side) == "string" and side or nil }
+  end
+  local function step()
+    local stop = math.min(pos + SOURCE_BATCH - 1, #ids)
+    for i = pos, stop do
+      local id = ids[i]
+      if type(id) == "number" then
+        local v, d = idList(try(lib.Item.vendors, id)), idList(try(lib.Item.npcDrops, id))
+        local o, q = idList(try(lib.Item.objectDrops, id)), idList(try(lib.Item.questRewards, id))
+        if v or d or o or q then
+          local dn = d and #d <= 3 and d or nil
+          items[id], n = { v = v, d = d and #d or nil, dn = dn, o = o and #o or nil, q = q }, n + 1
+          for _, npc in ipairs(v or {}) do noteNpc(npc) end
+          for _, npc in ipairs(dn or {}) do noteNpc(npc) end
+          for _, quest in ipairs(q or {}) do
+            if not quests[quest] then
+              local name = plain(try(lib.Quest.name, quest))
+              quests[quest] = type(name) == "string" and name or ""
+            end
+          end
+        end
+      end
+    end
+    pos = stop + 1
+    if pos <= #ids then
+      C_Timer.After(0, function() pcall(step) end)
+    else
+      DB.recipeSources = { at = time(), n = n, items = items, npcs = npcs, quests = quests }
+    end
+  end
+  step()
+end
+
+-- What the merchant in front of the player sells, with everything it costs besides gold (Merchant's Favor and other
+-- currencies, or items) and, for recipes, the reputation the tooltip asks for: DB.merchants[npcID] = { name, zone,
+-- subzone, faction (the player's), at, items = { [itemID] = { p = copper, n = stack size, c = { {currencyID or 0,
+-- itemID or 0, count}, ... }, rep = { faction, standing }, at } } }; DB.currencies[currencyID] = name. Items not in the
+-- list this time (sold out) stay. Read a moment after the window opens and again when it changes.
+local REP_PATTERN
+local function formatPattern(fmt)
+  if type(fmt) ~= "string" then return nil end
+  local p = fmt:gsub("%%%d%$", "%%"):gsub("([%(%)%.%+%-%*%?%[%]%^%$])", "%%%1"):gsub("%%s", "(.+)"):gsub("%%d", "(%%d+)")
+  return "^" .. p .. "$"
+end
+local function merchantNpc()
+  local guid = plain(try(UnitGUID, "npc"))
+  if type(guid) ~= "string" then return nil end
+  local kind, id = guid:match("^(%a+)%-[^-]*%-[^-]*%-[^-]*%-[^-]*%-(%d+)")      -- Creature-0-server-instance-zone-npcID-spawn
+  if kind ~= "Creature" and kind ~= "Vehicle" then return nil end
+  return tonumber(id)
+end
+local function merchantRep(index)
+  if not (C_TooltipInfo and C_TooltipInfo.GetMerchantItem) then return nil end
+  REP_PATTERN = REP_PATTERN or formatPattern(rawget(_G, "ITEM_REQ_REPUTATION")) or false
+  if not REP_PATTERN then return nil end
+  local data = try(C_TooltipInfo.GetMerchantItem, index)
+  for _, line in ipairs(type(data) == "table" and type(data.lines) == "table" and data.lines or {}) do
+    local text = type(line) == "table" and plain(line.leftText)
+    if type(text) == "string" then
+      local faction, standing = text:match(REP_PATTERN)
+      if faction then return { faction, standing } end
+    end
+  end
+end
+local function scanMerchant()
+  if not (GetMerchantNumItems and GetMerchantItemID) then return end      -- 0 items once the window is closed
+  local npc = merchantNpc()
+  if not npc then return end
+  DB.merchants = type(DB.merchants) == "table" and DB.merchants or {}
+  DB.currencies = type(DB.currencies) == "table" and DB.currencies or {}
+  local m = type(DB.merchants[npc]) == "table" and DB.merchants[npc] or {}
+  m.items = type(m.items) == "table" and m.items or {}
+  m.name, m.faction, m.at = plain(try(UnitName, "npc")), C and C.faction, time()
+  m.zone, m.subzone = plain(try(GetRealZoneText)), plain(try(GetSubZoneText))
+  local now = time()
+  for i = 1, math.min(plain(try(GetMerchantNumItems)) or 0, 300) do
+    local id = plain(try(GetMerchantItemID, i))
+    if type(id) == "number" and id > 0 then
+      local price, stack
+      local info = C_MerchantFrame and try(C_MerchantFrame.GetItemInfo, i)
+      if type(info) == "table" then
+        price, stack = plain(info.price), plain(info.stackCount)
+      else
+        local _, _, p, q = try(GetMerchantItemInfo, i)
+        price, stack = plain(p), plain(q)
+      end
+      local entry = { p = type(price) == "number" and price or nil, n = type(stack) == "number" and stack > 1 and stack or nil, at = now }
+      local count = plain(try(GetMerchantItemCostInfo, i))
+      for k = 1, math.min(type(count) == "number" and count or 0, 3) do
+        local _, value, link, name = try(GetMerchantItemCostItem, i, k)
+        value, link = plain(value), plain(link)
+        if type(value) == "number" and type(link) == "string" then
+          local currency, item = tonumber(link:match("currency:(%d+)")), tonumber(link:match("item:(%d+)"))
+          if currency or item then
+            entry.c = entry.c or {}
+            entry.c[#entry.c + 1] = { currency or 0, item or 0, value }
+            name = plain(name)
+            if currency and type(name) == "string" and name ~= "" then DB.currencies[currency] = name end
+          end
+        end
+      end
+      local _, _, _, _, _, classID = try(C_Item and C_Item.GetItemInfoInstant or GetItemInfoInstant, id)
+      if plain(classID) == 9 then entry.rep = merchantRep(i) end      -- 9: recipes
+      m.items[id] = entry
+    end
+  end
+  DB.merchants[npc] = m
+end
+local merchantPending = false
+local function requestMerchantScan(delay)
+  if merchantPending then return end
+  merchantPending = true
+  C_Timer.After(delay or 0.5, function()
+    merchantPending = false
+    pcall(scanMerchant)
+  end)
+end
+
+-- The realm's rule set, as Auctionator tells its auction houses apart: "normal" (PvE), "pvp", "rp", "rppvp" or
+-- "hardcore"; nil where the client has no game rules.
+local function ruleset()
+  local rules, enum = _G.C_GameRules, Enum and Enum.GameRule
+  if not (rules and type(rules.IsGameRuleActive) == "function" and enum) then return nil end
+  local on = function(rule) return rule ~= nil and plain(try(rules.IsGameRuleActive, rule)) == true end
+  local pvp, rp = on(enum.PvPRuleset), on(enum.RPRuleset)
+  if pvp and rp then return "rppvp" elseif pvp then return "pvp" elseif rp then return "rp" end
+  if on(enum.HardcoreRuleset) then return "hardcore" end
+  return "normal"
+end
+
 local function describeItem(itemID, seen)
   local getInfo = C_Item and C_Item.GetItemInfo
   local name, _, quality, itemLevel, minLevel, itemType, subType, stack, equipLoc, _, sellPrice,
@@ -798,8 +960,9 @@ local DECISION = {
   keep = { "Keep", 0.49, 0.81, 0.42 },
   forever = { "Keep forever", 0.60, 0.60, 0.60 },
   auction = { "Auction", 0.94, 0.75, 0.35 },
-  toss = { "Toss", 0.88, 0.41, 0.35 },
+  toss = { "Merchant", 0.91, 0.86, 0.35 },       -- stored as "toss"; "Destroy" where no merchant buys it (noValue())
   twink = { "Twink", 0.44, 0.70, 0.88 },
+  craft = { "Craft", 0.73, 0.58, 0.91 },        -- with "c", the name of what it is made into
 }
 
 -- How many of an item the character has, bags and bank.
@@ -810,16 +973,25 @@ local function haveCount(itemID, bagsOnly)
 end
 
 -- What to do with what is beyond the amount: the line under the decision, in the rest's colour.
-local SELL = { auction = { "at the auction house", 0.94, 0.75, 0.35 }, toss = { "to a merchant", 0.88, 0.41, 0.35 } }
+local SELL = { auction = { "at the auction house", 0.94, 0.75, 0.35 }, toss = { "to a merchant", 0.91, 0.86, 0.35 } }
+local DESTROY = { "Destroy", 0.88, 0.41, 0.35 }
+
+-- Items no merchant buys: "toss" on them means destroying them by hand.
+local function noValue(itemID)
+  local price = select(11, try(C_Item and C_Item.GetItemInfo or GetItemInfo, itemID))
+  return type(plain(price)) == "number" and price == 0
+end
 
 local function addNoteLines(tooltip, itemID)
   if type(itemID) ~= "number" then return end
   local note = noteFor(itemID)
   if type(note) ~= "table" then return end
   local d = DECISION[note.d]
+  if note.d == "toss" and noValue(itemID) then d = DESTROY end
   if d then
     local label = d[1]
     if note.d == "twink" and type(note.t) == "string" and note.t ~= "" then label = "Send to " .. note.t end
+    if note.d == "craft" and type(note.c) == "string" and note.c ~= "" then label = "Craft " .. note.c end
     local have, bags, sell
     if type(note.k) == "number" then
       have, bags = haveCount(itemID), haveCount(itemID, true)
@@ -868,7 +1040,18 @@ end
 -- Changing a decision in game: Alt+click on an item, or /bb keep and so on
 ---------------------------------------------------------------------------
 
-local DECISION_ORDER = { "keep", "forever", "auction", "toss", "twink" }
+-- The player only decides to get rid of an item ("Sell"); where it goes is worked out from the prices, as the
+-- helper does: the auction house when it brings clearly more after its 5% cut (10c and 20% more), otherwise a
+-- merchant. The helper looks again with the market prices too after the next /reload.
+local DECISION_ORDER = { "keep", "forever", "sell", "twink" }
+
+local function sellRoute(itemID, link)
+  local merchant = select(11, try(C_Item and C_Item.GetItemInfo or GetItemInfo, itemID))
+  merchant = type(plain(merchant)) == "number" and merchant or 0
+  local auction = auctionPrice(itemID, link)
+  if auction and auction * 0.95 >= merchant + math.max(10, merchant * 0.2) then return "auction" end
+  return merchant > 0 and "toss" or "auction"
+end
 
 local function setDecision(itemID, link, decision)
   local edits = myEdits(true)
@@ -884,9 +1067,15 @@ local function decisionMenu(itemID, link)
   if not (MenuUtil and MenuUtil.CreateContextMenu) then return false end
   return pcall(MenuUtil.CreateContextMenu, UIParent, function(_, root)
     root:CreateTitle("BagBoard: " .. (link or ("item " .. itemID)))
-    local chosen = function(d) local note = noteFor(itemID); return (note and note.d or "") == d end
-    local choose = function(d) setDecision(itemID, link, d) end
-    for _, d in ipairs(DECISION_ORDER) do root:CreateRadio(DECISION[d][1], chosen, choose, d) end
+    local chosen = function(d)
+      local now = noteFor(itemID)
+      now = now and now.d or ""
+      return now == d or (d == "sell" and (now == "auction" or now == "toss"))
+    end
+    local choose = function(d) setDecision(itemID, link, d == "sell" and sellRoute(itemID, link) or d) end
+    for _, d in ipairs(DECISION_ORDER) do
+      root:CreateRadio(d == "sell" and "Sell (auction house or merchant)" or DECISION[d][1], chosen, choose, d)
+    end
     root:CreateRadio("No decision", chosen, choose, "")
   end)
 end
@@ -897,7 +1086,7 @@ local function onModifiedItemClick(link)
   link = plain(link)
   local itemID = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
   if itemID and not decisionMenu(itemID, link) then
-    out("no menu on this client. Point at the item and type /bb keep, forever, auction, toss, twink or clear.")
+    out("no menu on this client. Point at the item and type /bb keep, forever, sell, twink or clear.")
   end
 end
 
@@ -921,7 +1110,7 @@ end
 -- buyback list: when an item marked Keep, Keep forever, Twink or Auction turns up there, it is bought back at once and a
 -- dialog asks: "Sell it" sells it again and lets that item be sold until the merchant window closes, "Sell and
 -- unmark" also removes the decision for good, "Keep it" leaves it in the bags. /bb guard switches it off.
-local GUARDED = { keep = true, forever = true, twink = true, auction = true }
+local GUARDED = { keep = true, forever = true, twink = true, auction = true, craft = true }
 local merchantOpen = false
 local buyback = nil              -- the buyback list as last seen: { "itemID:count", ... }; nil before the first look
 local sellAllowed = {}           -- itemID -> true, until the merchant window closes
@@ -1105,11 +1294,11 @@ sellToss = function(run)
     return
   end
   if run.stacks > 0 then
-    out("sold " .. run.stacks .. (run.stacks == 1 and " stack" or " stacks") .. " marked \"Toss\" or beyond the amount to keep"
+    out("sold " .. run.stacks .. (run.stacks == 1 and " stack" or " stacks") .. " marked \"Merchant\" or beyond the amount to keep"
       .. (run.priced and (" for " .. coins(run.copper)) or "") .. ". /bb autosell switches this off.")
   end
   if #run.names > 0 then
-    out("marked \"Toss\" but without a sell price, destroy by hand: " .. table.concat(run.names, ", "))
+    out("nobody buys these, destroy by hand: " .. table.concat(run.names, ", "))
   end
 end
 
@@ -1128,10 +1317,10 @@ SlashCmdList["BAGBOARD"] = function(msg)
   local raw = (msg or ""):match("^%s*(.-)%s*$")
   msg = raw:lower()
   local word = msg:match("^(%a+)") or ""
-  if DECISION[word] or word == "clear" then
+  if DECISION[word] or word == "clear" or word == "sell" then
     local itemID, link = commandItem(raw)
     if itemID then
-      setDecision(itemID, link, word == "clear" and "" or word)
+      setDecision(itemID, link, word == "clear" and "" or word == "sell" and sellRoute(itemID, link) or word)
     else
       out("point at an item, or add its link: /bb " .. word .. " [item]")
     end
@@ -1146,7 +1335,7 @@ SlashCmdList["BAGBOARD"] = function(msg)
     out(DB.noSellGuard and "sell guard off: every item can be sold." or "sell guard on: selling an item marked Keep, Twink or Auction is undone and asked about.")
   elseif msg == "autosell" then
     DB.noAutoSell = not DB.noAutoSell or nil
-    out(DB.noAutoSell and "items marked Toss are no longer sold by themselves." or "items marked Toss are sold when you open a merchant.")
+    out(DB.noAutoSell and "items marked Merchant are no longer sold by themselves." or "items marked Merchant are sold when you open a merchant.")
   elseif msg == "show" then
     DB.hideButton = nil
     makeButton():Show()
@@ -1162,15 +1351,20 @@ SlashCmdList["BAGBOARD"] = function(msg)
     if type(prices) == "table" then
       out((prices.n or 0) .. " auction prices of recipe materials and products, for the page's Craft view.")
     end
+    local sources = DB and type(DB.recipeSources) == "table" and DB.recipeSources
+    if sources then out((sources.n or 0) .. " recipe items with a source from Questie.") end
+    local merchants = 0
+    for _ in pairs(DB and type(DB.merchants) == "table" and DB.merchants or {}) do merchants = merchants + 1 end
+    if merchants > 0 then out(merchants .. " merchants' stock recorded.") end
     if DB and DB.lastError then out("last error: " .. DB.lastError) end
     local version, build = addonVersion()
     out("version " .. (version or "?") .. (build and (", build " .. build) or ", no build stamp"))
     local changed = 0
     for _ in pairs(myEdits() or {}) do changed = changed + 1 end
     if changed > 0 then out(changed .. " decisions changed in game, the page gets them at the next /reload or logout.") end
-    out("Alt+click an item to change its decision, or point at it and type /bb keep, forever, auction, toss, twink or clear.")
+    out("Alt+click an item to change its decision, or point at it and type /bb keep, forever, sell, twink or clear.")
     out("sell guard for items marked Keep, Twink or Auction: " .. (DB and DB.noSellGuard and "off" or "on") .. ". /bb guard switches it.")
-    out("items marked Toss are sold when you open a merchant: " .. (DB and DB.noAutoSell and "off" or "on") .. ". /bb autosell switches it.")
+    out("items marked Merchant are sold when you open a merchant: " .. (DB and DB.noAutoSell and "off" or "on") .. ". /bb autosell switches it.")
     out("/bb sync saves and reloads. /bb hide or /bb show for the button.")
   end
 end
@@ -1242,6 +1436,9 @@ function handlers.PLAYER_LOGIN()
   C.race = UnitRace("player")
   C.faction = UnitFactionGroup and UnitFactionGroup("player") or nil
   C.locale = GetLocale and GetLocale() or nil
+  C.ruleset = plain(ruleset())
+  local region = plain(try(GetCurrentRegionName))
+  C.region = type(region) == "string" and region ~= "" and region:lower() or nil
   -- Decisions changed in game that the helper has put into the notes are done with.
   local all = _G.BagBoardNotes
   local applied = type(all) == "table" and type(all.applied) == "table" and all.applied[key]
@@ -1262,6 +1459,7 @@ function handlers.PLAYER_LOGIN()
   requestScan(2)
   C_Timer.After(5, function() pcall(buildQuestIndex) end)
   C_Timer.After(8, function() pcall(scanPrices) end)
+  C_Timer.After(12, function() pcall(scanRecipeSources) end)
 end
 
 -- No scan at PLAYER_LOGOUT: the client has already dropped the character's data by then, and the scan
@@ -1274,8 +1472,12 @@ function handlers.MERCHANT_SHOW()
   buyback = nil
   guardSales()                   -- remembers what is in the buyback list already
   sellTossed()
+  requestMerchantScan(0.5)
 end
-function handlers.MERCHANT_UPDATE() guardSales() end
+function handlers.MERCHANT_UPDATE()
+  guardSales()
+  requestMerchantScan(1)
+end
 function handlers.MERCHANT_CLOSED()
   merchantOpen = false
   buyback = nil

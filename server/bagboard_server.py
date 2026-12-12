@@ -52,11 +52,12 @@ TWINKS = {}         # per profession (skill line ID) the characters its material
 PROF_ORDER = []     # professions (skill line IDs), the one that wins an item first
 MAX_NOTES_BYTES = 2_000_000
 NOTES_LOCK = threading.Lock()       # one notes change at a time
-NOTE_FIELDS = ("d", "r", "t", "a", "n", "k", "s")  # decision, the player's remark, twink to send to, automatic, the rules' note,
-# how many to keep or send (empty: all), and what to do with the rest ("auction" or "toss")
+NOTE_FIELDS = ("d", "r", "t", "a", "n", "k", "s", "c")  # decision, the player's remark, twink to send to, automatic, the rules' note,
+# how many to keep or send (empty: all), what to do with the rest ("auction" or "toss"), and for "craft" the recipe
+# (spell ID) it is made into
 # "a" is "auto" on a decision the page set by its rules (it may replace or remove that one again) and "off" on an
 # item whose recommendation the player cleared (no rule sets one again). Anything else was decided by the player.
-DECISIONS = ("keep", "forever", "auction", "toss", "twink")
+DECISIONS = ("keep", "forever", "auction", "toss", "twink", "craft")
 INGAME = os.path.join(DATA, "bagboard-ingame.json")     # per character, the time of the newest in-game decision taken over
 INGAME_LOCK = threading.Lock()
 INGAME_SEEN = None                  # the saved file that was last looked through: (name, modification time)
@@ -69,7 +70,7 @@ RECIPE_LOCALE = "deDE"              # language of the recipe and profession name
 RECIPE_ENGLISH = "enUS"             # the English names are kept as well ("en", "skillsEn")
 RECIPE_CACHE = os.path.join(DATA, "recipe-cache.json")
 RECIPE_CHECK = 7 * 86400            # ask once a week whether there is a newer game build
-RECIPE_FORMAT = 9                   # raise this when the cache file's layout changes, to build it again
+RECIPE_FORMAT = 10                  # raise this when the cache file's layout changes, to build it again
 RECIPE_RETRY = 3600                 # after a failed download
 USER_AGENT = "BagBoard-helper"
 # Abgefangene Kisten (waylaid crates): the tier is only in the name; the payout per tier is on the page.
@@ -406,6 +407,10 @@ def write_lua(notes):
                     fields.append("s = " + lua_string(note["s"]))
             if note.get("t") and note.get("d") == "twink":
                 fields.append("t = " + lua_string(note["t"]))
+            if note.get("d") == "craft" and note.get("c"):
+                made = craft_product_name(note["c"])
+                if made:
+                    fields.append("c = " + lua_string(made))
             if fields:
                 lines.append("      [%d] = { %s }," % (int(key), ", ".join(fields)))
         lines.append("    },")
@@ -416,6 +421,12 @@ def write_lua(notes):
     ids = price_ids()
     if ids:
         lines.append("  priceIDs = {     -- what recipes make or use: the addon asks Auctionator for their prices")
+        for i in range(0, len(ids), 20):
+            lines.append("    " + ", ".join(str(x) for x in ids[i:i + 20]) + ",")
+        lines.append("  },")
+    ids = recipe_item_ids()
+    if ids:
+        lines.append("  recipeItems = {     -- items that teach a recipe: the addon asks Questie where they come from")
         for i in range(0, len(ids), 20):
             lines.append("    " + ", ".join(str(x) for x in ids[i:i + 20]) + ",")
         lines.append("  },")
@@ -434,11 +445,18 @@ def price_ids():
     info = cache.get("info") or {}
     ids = {int(i) for i in (cache.get("items") or {})}
     ids |= {r["makes"] for recipes in (cache.get("items") or {}).values() for r in recipes if r.get("makes")}
+    ids |= {r["teach"] for recipes in (cache.get("items") or {}).values() for r in recipes if r.get("teach")}
     crates = cache.get("crates") or {}
     ids |= {int(c) for c in crates} | {o[0] for c in crates.values() for o in c.get("options", []) if o[0]}
     writs = cache.get("writs") or {}
     ids |= {int(w) for w in writs} | {w["item"] for w in writs.values() if w.get("item")} | {int(i) for i in (cache.get("sealed") or {}).values()}
     return sorted(i for i in ids if not (info.get(str(i)) or [0, 0, 0])[2])
+
+
+def recipe_item_ids():
+    """Every item that teaches a recipe (teach in the recipe list), tradeable or not; empty without the list."""
+    cache = RECIPES.cache if RECIPES else {}
+    return sorted({r["teach"] for recipes in (cache.get("items") or {}).values() for r in recipes if r.get("teach")})
 
 
 LUA_TOKEN = re.compile(r'''\s+|--[^\n]*|"((?:[^"\\]|\\.)*)"|(-?(?:0x[0-9a-fA-F]+|\d+\.?\d*(?:[eE][-+]?\d+)?|\.\d+))|([A-Za-z_]\w*)|([{}\[\]=,;])''', re.S)
@@ -672,6 +690,8 @@ def merge_notes(changes):
             if note.get("d") not in ("keep", "twink"):
                 note.pop("k", None)     # an amount belongs to keeping and sending only
                 note.pop("s", None)
+            if note.get("d") != "craft":
+                note.pop("c", None)     # a recipe belongs to crafting only
             note.pop("ra", None)    # the automatic remark of version 1.6 and before, now "n"
             if note.get("d") or note.get("r") or note.get("a") or note.get("n"):
                 bucket[item] = note
@@ -1059,6 +1079,17 @@ MARKET_STALE = 7        # days after which an Auctionator price gives way to Tra
 def sale_decision(item, it, db):
     """Auction or Toss for an item to be sold: the auction price (Auctionator's when at most MARKET_STALE days old,
     otherwise TradeSkillMaster's market value) against what a merchant pays."""
+    return sale_quote(item, it, db)[0]
+
+
+def coins(copper):
+    copper = int(copper)
+    g, s, c = copper // 10000, copper // 100 % 100, copper % 100
+    return " ".join("%d%s" % (v, u) for v, u in ((g, "g"), (s, "s"), (c, "c")) if v) or "0c"
+
+
+def sale_quote(item, it, db):
+    """(Auction, Toss or None, why): where an item sells best, and the prices behind it, per piece."""
     auction, age = it.get("auction"), it.get("auctionAge")
     for prices in (db.get("prices") or {}).values() if isinstance(db.get("prices"), dict) else []:
         if isinstance(prices, dict) and isinstance(prices.get("p"), dict) and prices["p"].get(int(item)):
@@ -1067,11 +1098,14 @@ def sale_decision(item, it, db):
         market = (MARKET.prices()["items"].get(item) if MARKET else None) or []
         auction = market[0] if market and isinstance(market[0], (int, float)) and market[0] > 0 else auction
     merchant = it.get("sell") if isinstance(it.get("sell"), (int, float)) and not it.get("hasNoValue") else 0
+    paid = "a merchant pays %s" % coins(merchant) if merchant > 0 else "no merchant buys it"
     if isinstance(auction, (int, float)) and auction > 0:
         net = auction * (1 - AUCTION_CUT)
+        quote = "the auction house brings %s after the cut, %s" % (coins(net), paid)
         if net >= merchant + max(SELL_MARGIN[0], merchant * SELL_MARGIN[1]):
-            return "auction"
-    return "toss" if merchant > 0 else None
+            return "auction", quote
+        return ("toss", quote + " (no clear gain)") if merchant > 0 else (None, quote)
+    return ("toss", "no auction price; " + paid) if merchant > 0 else (None, "no auction price, and " + paid)
 
 
 def food_decision(key, item, it, plan, cook, chars, edible, db):
@@ -1081,8 +1115,8 @@ def food_decision(key, item, it, plan, cook, chars, edible, db):
     if not entry:
         if item not in edible:
             return None
-        sale = sale_decision(item, it, db)
-        return {"d": sale, "t": "", "why": "food that no character needs: better food is at hand"} if sale else None
+        sale, quote = sale_quote(item, it, db)
+        return {"d": sale, "t": "", "why": "food that no character needs: better food is at hand; " + quote} if sale else None
     why = "food: " + entry["remark"]
     if entry["material"]:
         if not cook or cook == key:
@@ -1092,6 +1126,143 @@ def food_decision(key, item, it, plan, cook, chars, edible, db):
     if key in eaters or not eaters:
         return {"d": "keep", "t": "", "k": entry["need"], "why": why}
     return {"d": "twink", "t": eaters[0], "k": entry["need"], "why": why}
+
+
+# Making something to sell: a recipe is worth it when its product brings, after the auction house's cut, at least
+# this many copper and this share more than its materials would (own ones at what selling them brings, missing ones
+# at what buying them costs): the page's "Markup".
+CRAFT_MARGIN = (100, 0.25)
+LEARN_SOON = 25         # a recipe nobody knows counts when a character of its profession is this close to its learn skill
+
+
+BY_ID = [None, {}]     # the recipe list it was worked out for, and recipe ID -> recipe
+
+
+def recipe_by_id(cache):
+    """Recipe (spell) ID -> the recipe, from the recipe list; worked out once per list."""
+    if BY_ID[0] is not cache.get("items"):
+        found = {}
+        for recipes in (cache.get("items") or {}).values():
+            for r in recipes:
+                found.setdefault(str(r.get("id")), r)
+        BY_ID[:] = [cache.get("items"), found]
+    return BY_ID[1]
+
+
+def craft_product_name(recipe_id):
+    cache = RECIPES.cache if RECIPES else {}
+    r = recipe_by_id(cache).get(str(recipe_id)) if cache.get("items") else None
+    if not r:
+        return None
+    return ((cache.get("info") or {}).get(str(r.get("makes"))) or [None])[0] or r.get("name")
+
+
+class Pricer:
+    """Per piece: what an item sells for (the auction price after the cut, or a merchant's, whichever is more) and
+    what buying it costs (a merchant's price where one sells it, otherwise the auction price). Auction prices are
+    Auctionator's while at most MARKET_STALE days old, otherwise TradeSkillMaster's market value."""
+
+    def __init__(self, db, cache):
+        self.info = cache.get("info") or {}
+        self.auction, self.vendor = {}, {}
+        market = (MARKET.prices()["items"] if MARKET else None) or {}
+        for prices in (db.get("prices") or {}).values() if isinstance(db.get("prices"), dict) else []:
+            if not isinstance(prices, dict):
+                continue
+            ages = prices.get("age") or {}
+            for item, p in (prices.get("p") or {}).items():
+                age = ages.get(item)
+                if isinstance(p, (int, float)) and p > 0 and not (isinstance(age, (int, float)) and age > MARKET_STALE):
+                    self.auction[str(item)] = p
+            for item, v in (prices.get("v") or {}).items():
+                if isinstance(v, (int, float)) and v > 0:
+                    self.vendor[str(item)] = v
+        for item, row in market.items():
+            if str(item) not in self.auction and row and isinstance(row[0], (int, float)) and row[0] > 0:
+                self.auction[str(item)] = row[0]
+
+    def sells(self, item):
+        merchant = (self.info.get(item) or [None, None, None, 0])[3] or 0
+        auction = self.auction.get(item)
+        best = max(auction * (1 - AUCTION_CUT) if auction else 0, merchant)
+        return best or None
+
+    def costs(self, item):
+        return self.vendor.get(item) or self.auction.get(item)
+
+
+def craft_options(item, cache, pricer, stock):
+    """The recipes that use the item and make something worth more than their materials, best first:
+    [(markup per craft, product value, recipe)]."""
+    info, reagents, found = cache.get("info") or {}, cache.get("reagents") or {}, []
+    for r in (cache.get("items") or {}).get(item) or []:
+        made = str(r.get("makes") or "")
+        if not made or (info.get(made) or [None, None, 1])[2]:
+            continue            # makes nothing, or nothing that can be traded
+        value = pricer.sells(made)
+        mats = reagents.get(str(r.get("id"))) or []
+        if not value or not mats:
+            continue
+        cost = 0
+        for mat, count in mats:
+            mat = str(mat)
+            price = pricer.sells(mat) if stock.get(mat, 0) >= count else pricer.costs(mat)
+            if not price:
+                cost = None
+                break
+            cost += price * count
+        if cost is None:
+            continue
+        value *= r.get("n") or 1
+        markup = value - cost
+        if markup >= max(CRAFT_MARGIN[0], cost * CRAFT_MARGIN[1]):
+            found.append((markup, value, r))
+    found.sort(key=lambda f: -f[0])
+    return found
+
+
+def known_recipes(chars, cache):
+    """Recipe ID -> the characters whose profession window showed it as learned."""
+    known = {}
+    for key, c in chars.items():
+        books = c.get("recipes")
+        for book in (books.values() if isinstance(books, dict) else []):
+            rows = book.get("list") if isinstance(book, dict) else None
+            for r in (rows.values() if isinstance(rows, dict) else rows if isinstance(rows, list) else []):
+                if isinstance(r, dict) and r.get("learned") and r.get("id"):
+                    known.setdefault(str(r["id"]), []).append(key)
+    return known
+
+
+def craft_decision(chars, key, item, cache, pricer, known, stock):
+    """Craft, Twink or Keep for a material that makes something worth clearly more than its materials:
+    Craft where the carrying character knows the recipe, Twink to one who does, Keep (with the recipe in the note)
+    while a character of the profession can learn it soon."""
+    names = cache.get("skills") or {}
+    if item in pricer.vendor:
+        return None             # merchants sell more of it whenever it is needed
+    for markup, value, r in craft_options(item, cache, pricer, stock):
+        product = ((cache.get("info") or {}).get(str(r.get("makes"))) or [r.get("name")])[0]
+        rid, gain = str(r.get("id")), "+" + coins(markup)
+        why = ("%s brings" % product if r.get("name") == product else "%s makes %s, which brings" % (r.get("name"), product)) \
+            + " %s more than its materials" % coins(markup)
+        knowers = known.get(rid) or []
+        if key in knowers:
+            return {"d": "craft", "c": rid, "why": why, "craft": "Craft: %s (%s)" % (product, gain)}
+        if knowers:
+            order = [k for k in TWINKS.get(str(r.get("skill")), []) if k in knowers] + knowers
+            who = order[0]
+            return {"d": "twink", "t": who, "why": why + "; %s knows the recipe" % (chars[who].get("name") or who),
+                    "craft": "Craft: %s (%s), %s" % (product, gain, chars[who].get("name") or who)}
+        prof, learn = names.get(str(r.get("skill"))), r.get("learn")
+        learners = sorted(((char_skill(c, prof), k) for k, c in chars.items() if char_skill(c, prof) is not None
+                           and (not learn or learn <= char_skill(c, prof) + LEARN_SOON)), reverse=True)
+        if learners:
+            who = learners[0][1]
+            where = ", learn at %d" % learn if learn else ", learn at a trainer"
+            return {"d": "keep", "why": why + "; nobody knows the recipe yet, %s could learn it" % (chars[who].get("name") or who),
+                    "craft": "Craft: %s (%s)%s, %s" % (product, gain, where, chars[who].get("name") or who)}
+    return None
 
 
 def apply_recommendations():
@@ -1112,6 +1283,12 @@ def apply_recommendations():
             return False
         order, reasons = prof_order(), {}
         plan, cook, edible = food_plan(chars, cache, db)
+        pricer, known, stock = Pricer(db, cache), known_recipes(chars, cache), {}
+        for c in chars.values():
+            for part in ("bags", "bank"):
+                counts = c.get(part)
+                for i, n in (counts.items() if isinstance(counts, dict) else []):
+                    stock[str(i)] = stock.get(str(i), 0) + (n if isinstance(n, int) else 0)
 
         def work(notes):
             changes = []
@@ -1123,6 +1300,8 @@ def apply_recommendations():
                         rec = recommend(chars, key, str(item), it, cache, order)
                         if not rec and not it.get("bound"):
                             rec = food_decision(key, str(item), it, plan, cook, chars, edible, db)
+                            if not rec or rec["d"] in ("auction", "toss"):     # making it into something beats selling it
+                                rec = craft_decision(chars, key, str(item), cache, pricer, known, stock) or rec
                         elif rec and rec.get("k") and (key, str(item)) in plan:
                             rec["k"] += plan[(key, str(item))]["need"]      # skill-ups and food both
                         if rec and rec.get("k") and rec["d"] in ("keep", "twink"):
@@ -1135,6 +1314,8 @@ def apply_recommendations():
                     parts = ["Skill " + recs[item]["skill"]] if (recs.get(item) or {}).get("skill") else []
                     if (key, item) in plan:
                         parts.append(plan[(key, item)]["remark"])
+                    if (recs.get(item) or {}).get("craft"):
+                        parts.append(recs[item]["craft"])
                     want = "; ".join(parts)
                     if (note.get("n") or "") != want:
                         changes.append({"char": key, "id": item, "n": want})
@@ -1143,21 +1324,35 @@ def apply_recommendations():
                         continue
                     item, note = str(item), bucket.get(str(item))
                     note = note if isinstance(note, dict) else {}
-                    if note.get("a") == "off" or (note.get("d") and note.get("a") != "auto"):
-                        continue        # the player's own
+                    if note.get("a") == "off":
+                        continue
+                    if note.get("d") and note.get("a") != "auto":
+                        # The player's own decision. The player only decides to get rid of something: where it is
+                        # sold (Auction or Toss, also for the rest beyond an amount to keep) is the board's.
+                        route, why = sale_quote(item, it, db)
+                        if note["d"] in ("auction", "toss"):
+                            reasons.setdefault(key, {})[item] = why
+                            if route and route != note["d"]:
+                                changes.append({"char": key, "id": item, "d": route})
+                        elif note["d"] in ("keep", "twink") and note.get("k") and route and route != note.get("s"):
+                            changes.append({"char": key, "id": item, "s": route})
+                        continue
                     rec = recs.get(item)
                     d, t = (rec["d"], rec.get("t", "")) if rec else ("", "")
                     k = str(rec["k"]) if rec and rec.get("k") else ""
                     s = rec.get("s", "") if rec else ""
+                    cr = rec.get("c", "") if rec else ""
                     if rec:
                         reasons.setdefault(key, {})[item] = rec["why"]
-                    if (note.get("d") or "", note.get("t") or "", note.get("k") or "", note.get("s") or "") != (d, t, k, s):
-                        changes.append({"char": key, "id": item, "d": d, "t": t, "k": k, "s": s, "a": "auto" if d else ""})
+                    if (note.get("d") or "", note.get("t") or "", note.get("k") or "", note.get("s") or "",
+                            note.get("c") or "") != (d, t, k, s, cr):
+                        changes.append({"char": key, "id": item, "d": d, "t": t, "k": k, "s": s, "c": cr,
+                                        "a": "auto" if d else ""})
                 # an automatic decision on an item the character no longer has goes; a remark on it stays
                 carried = set(str(i) for i in items) if isinstance(items, dict) else set()
                 for item, note in bucket.items():
                     if isinstance(note, dict) and note.get("a") == "auto" and item not in carried:
-                        changes.append({"char": key, "id": item, "d": "", "t": "", "k": "", "s": "", "a": ""})
+                        changes.append({"char": key, "id": item, "d": "", "t": "", "k": "", "s": "", "c": "", "a": ""})
             return changes
 
         before = notes_mtime()
@@ -1256,17 +1451,20 @@ def build_recipes(version):
     except (OSError, ValueError) as e:
         print("No learn skills for recipes and no crates: %s" % e)
         item_effects = item_links = None
-    learn = recipe_learn_ranks(sparse, lines, seen, item_effects, item_links)
+    learn, teach = recipe_learn_ranks(sparse, lines, seen, item_effects, item_links)
     for entries in items.values():
         for recipe in entries:
             if recipe["id"] in learn and "learn" not in recipe:
                 recipe["learn"] = learn[recipe["id"]]
+            if recipe["id"] in teach:
+                recipe["teach"] = teach[recipe["id"]]       # the item that teaches it (Rezept, Muster, Pläne ...)
     made = {str(r["ID"]): r["Display_lang"] for r in sparse if int(r["ID"]) in onward and r["Display_lang"]}
     # Every recipe's materials, and for every material and product: name, quality, whether it cannot be traded
     # (binds when picked up, or a quest item) and what a merchant pays. For the prices on the page.
     used = {spell for spell, _ in seen}
     recipe_reagents = {str(spell): [[item, count] for item, count in reagents[spell]] for spell in used}
     priced = {item for spell in used for item, _ in reagents[spell]} | {makes[spell] for spell in used if spell in makes}
+    priced |= {teach[spell] for spell in used if spell in teach}
     try:
         crates = build_crates(version, sparse, spell_effects, item_effects, item_links, items) if item_effects else {}
     except (OSError, ValueError, KeyError) as e:
@@ -1314,11 +1512,12 @@ def build_recipes(version):
 
 
 def recipe_learn_ranks(sparse, lines, recipes, item_effects, item_links):
-    """spell -> the lowest RequiredSkillRank of the items that teach it, counting only items that need the recipe's
-    own profession. recipes: (spell, profession) pairs. Empty when the item tables are missing (None), so that the
-    rest of the recipe list still works."""
+    """({spell: the lowest RequiredSkillRank of the items that teach it}, {spell: that item's ID}), counting only items
+    that need the recipe's own profession, tradeable ones first for the item. recipes: (spell, profession) pairs.
+    Both empty when the item tables are missing (None), so that the rest of the recipe list still works."""
     if item_effects is None or item_links is None:
-        return {}
+        return {}, {}
+    bound = {r["ID"] for r in sparse if r.get("Bonding") in ("1", "4")}
     fold = lambda line: lines[line][1] if lines.get(line, ("", 0))[1] in lines else line
     skill_of = {}
     for r in sparse:
@@ -1330,13 +1529,14 @@ def recipe_learn_ranks(sparse, lines, recipes, item_effects, item_links):
     for r in item_links:
         spell, item = effects.get(r["ItemEffectID"]), skill_of.get(r["ItemID"])
         if item and spell:
-            taught.setdefault(spell, []).append(item)
-    learn = {}
+            taught.setdefault(spell, []).append(item + (int(r["ItemID"]),))
+    learn, teach = {}, {}
     for spell, skill in recipes:
-        ranks = [rank for line, rank in taught.get(spell, []) if line == skill]
-        if ranks:
-            learn[spell] = min(ranks)
-    return learn
+        items = sorted((str(i) in bound, rank, i) for line, rank, i in taught.get(spell, []) if line == skill)
+        if items:
+            learn[spell] = min(rank for _, rank, _ in items)
+            teach[spell] = items[0][2]
+    return learn, teach
 
 
 def name_words(text):
