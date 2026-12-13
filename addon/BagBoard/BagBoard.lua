@@ -973,7 +973,8 @@ local function haveCount(itemID, bagsOnly)
 end
 
 -- What to do with what is beyond the amount: the line under the decision, in the rest's colour.
-local SELL = { auction = { "at the auction house", 0.94, 0.75, 0.35 }, toss = { "to a merchant", 0.91, 0.86, 0.35 } }
+local SELL = { auction = { "Sell %d as Auction", 0.94, 0.75, 0.35 }, toss = { "Sell %d at Merchant", 0.91, 0.86, 0.35 } }
+local SELL_UNKNOWN = { "Sell %d, unknown price", 0.85, 0.85, 0.85 }     -- the helper knows no price for the rest
 local DESTROY = { "Destroy", 0.88, 0.41, 0.35 }
 
 -- Items no merchant buys: "toss" on them means destroying them by hand.
@@ -982,35 +983,65 @@ local function noValue(itemID)
   return type(plain(price)) == "number" and price == 0
 end
 
+-- A dish without a note of its own (cooked since the last /reload): who eats it, from the note of a material
+-- that is cooked into it (f.dish), so that it shows at once.
+local function cookedNote(itemID)
+  local notes = myNotes()
+  for _, other in pairs(type(notes) == "table" and notes or {}) do
+    local f = type(other) == "table" and other.f
+    if type(f) == "table" and f.dish == itemID and type(f.eat) == "table" then
+      return { f = { eat = f.eat } }
+    end
+  end
+  return nil
+end
+
 local function addNoteLines(tooltip, itemID)
   if type(itemID) ~= "number" then return end
-  local note = noteFor(itemID)
+  local note = noteFor(itemID) or cookedNote(itemID)
   if type(note) ~= "table" then return end
   local d = DECISION[note.d]
   if note.d == "toss" and noValue(itemID) then d = DESTROY end
-  if d then
-    local label = d[1]
-    if note.d == "twink" and type(note.t) == "string" and note.t ~= "" then label = "Send to " .. note.t end
-    if note.d == "craft" and type(note.c) == "string" and note.c ~= "" then label = "Craft " .. note.c end
-    local have, bags, sell
-    if type(note.k) == "number" then
-      have, bags = haveCount(itemID), haveCount(itemID, true)
-      label = label .. " " .. note.k .. (have and (" of " .. have) or "")
-      if have and bags and have > bags then label = label .. " (bags " .. bags .. ", bank " .. (have - bags) .. ")" end
-      sell = SELL[note.s] and have and have > note.k and SELL[note.s]
-    end
-    tooltip:AddLine("BagBoard: " .. label, d[2], d[3], d[4])
-    if sell then tooltip:AddLine("Sell " .. (have - note.k) .. " " .. sell[1], sell[2], sell[3], sell[4]) end
-  end
   local r = type(note.r) == "string" and note.r ~= "" and note.r or nil
   local n = type(note.n) == "string" and note.n ~= "" and note.n or nil
-  if r then
-    tooltip:AddLine((d and "" or "BagBoard: ") .. r, 0.91, 0.88, 0.83, true)
+  -- The food plan (from the helper, f = { craft = dish, learned, eat = { { name, levels to go, is it me } } }) takes
+  -- the place of a Keep, Send or Craft line: what to cook, then who eats it.
+  local food = type(note.f) == "table" and (not note.d or note.d == "keep" or note.d == "twink" or note.d == "craft") and note.f or nil
+  if not (d or r or n or food) then return end
+  tooltip:AddLine("BagBoard", 0.4, 0.8, 1)      -- a heading of its own, in the colour of the addon's chat messages
+  if d then
+    -- The amount goes into the line only where it is less than what bags and bank hold.
+    local have = haveCount(itemID)
+    local k = type(note.k) == "number" and have and note.k < have and note.k or nil
+    local num = k and (" " .. k) or ""
+    local label = d[1] .. num
+    if note.d == "forever" then label = "Keep" .. num .. " forever" end
+    if note.d == "twink" and type(note.t) == "string" and note.t ~= "" then label = "Send" .. num .. " to " .. note.t end
+    if note.d == "craft" and type(note.c) == "string" and note.c ~= "" then label = "Craft" .. num .. " " .. note.c end
+    -- In the order of acting: first what becomes of the rest beyond that amount (sold or destroyed now), then the
+    -- decision for what stays.
+    local rest = k and have - k or 0
+    local sell = rest > 0 and (SELL[note.s] or SELL_UNKNOWN)
+    if sell and note.s == "toss" and noValue(itemID) then sell = { "Destroy %d", DESTROY[2], DESTROY[3], DESTROY[4] } end
+    if sell then tooltip:AddLine(sell[1]:format(rest), sell[2], sell[3], sell[4]) end
+    if not food then tooltip:AddLine(label, d[2], d[3], d[4]) end
   end
-  if n then                       -- the helper's rules: skill-ups and food, in grey
-    tooltip:AddLine(((d or r) and "" or "BagBoard: ") .. n, 0.6, 0.6, 0.6, true)
+  if food then
+    if type(food.craft) == "string" then
+      local c = DECISION.craft
+      tooltip:AddLine("Craft " .. food.craft .. (food.learned and "" or " (recipe not learned)"), c[2], c[3], c[4])
+    end
+    for _, e in ipairs(type(food.eat) == "table" and food.eat or {}) do
+      if type(e) == "table" and type(e[1]) == "string" then
+        local later = type(e[2]) == "number" and e[2] > 0 and (" (in " .. e[2] .. " lvl)") or ""
+        local c = e[3] and DECISION.keep or DECISION.twink
+        tooltip:AddLine((e[3] and "Keep to Consume" or ("Send to " .. e[1])) .. later, c[2], c[3], c[4])
+      end
+    end
   end
-  if d or r or n then tooltip:Show() end
+  if r then tooltip:AddLine(r, 0.91, 0.88, 0.83, true) end
+  if n then tooltip:AddLine(n, 0.6, 0.6, 0.6, true) end       -- the helper's rules: skill-ups and food, in grey
+  tooltip:Show()
 end
 
 local function onTooltipItem(tooltip, data)
@@ -1033,6 +1064,89 @@ local function hookTooltips()
     for _, tooltip in ipairs({ GameTooltip, ItemRefTooltip }) do
       if tooltip and tooltip.HookScript then pcall(tooltip.HookScript, tooltip, "OnTooltipSetItem", guarded) end
     end
+  end
+end
+
+---------------------------------------------------------------------------
+-- Auctionator's selling tab: a badge on each item, and the amount to post
+---------------------------------------------------------------------------
+
+-- How many of an item go to the auction house now, from its note: everything for Auction; for Keep, Twink and Craft with
+-- an amount what is carried beyond it (bags and bank) where that rest goes to auction or has no known price;
+-- 0 for everything else that has a decision (kept, sent, crafted, or sold to a merchant). nil: no decision.
+-- "all" stands for everything in the bags.
+local function auctionAmount(itemID)
+  local note = noteFor(itemID)
+  if type(note) ~= "table" or not DECISION[note.d] then return nil end
+  if note.d == "auction" then return "all" end
+  if (note.d == "keep" or note.d == "twink" or note.d == "craft") and type(note.k) == "number" and note.s ~= "toss" then
+    local have = haveCount(itemID)
+    return have and math.max(0, have - note.k) or 0
+  end
+  return 0
+end
+
+local function itemIDOf(info)
+  if type(info) ~= "table" then return nil end
+  local key = type(info.itemKey) == "table" and plain(info.itemKey.itemID)
+  if type(key) == "number" then return key end
+  local id = plain(info.itemID)
+  if type(id) == "number" then return id end
+  local link = plain(info.itemLink)
+  return type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+end
+
+-- The badge: a gold coin where the item goes to auction (with the number where it is only part of what is
+-- carried), a red cross where it does not; nothing for items without a decision.
+local function setBadge(button, info)
+  local amount = info and auctionAmount(itemIDOf(info))
+  if not button.bagboardBadge then
+    if amount == nil then return end
+    local icon = button:CreateTexture(nil, "OVERLAY", nil, 7)
+    icon:SetSize(14, 14)
+    icon:SetPoint("TOPLEFT", button, "TOPLEFT", 1, -1)
+    local text = button:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
+    text:SetPoint("LEFT", icon, "RIGHT", 1, 0)
+    text:SetTextColor(0.94, 0.75, 0.35)
+    button.bagboardBadge, button.bagboardCount = icon, text
+  end
+  local icon, text = button.bagboardBadge, button.bagboardCount
+  if amount == nil then
+    icon:Hide(); text:Hide()
+    return
+  end
+  icon:SetTexture(amount == 0 and "Interface\\Buttons\\UI-GroupLoot-Pass-Up" or "Interface\\MoneyFrame\\UI-GoldIcon")
+  icon:Show()
+  local count = plain(info.itemCount)
+  text:SetText(type(amount) == "number" and amount > 0 and type(count) == "number" and amount < count and tostring(amount) or "")
+  text:Show()
+end
+
+-- After Auctionator has filled in the quantity for the item picked: the amount from the note, at most what can be
+-- posted (Auctionator's limit: the bags, not the bank).
+local function setQuantity(sale)
+  local field = sale.Quantity
+  local amount = auctionAmount(itemIDOf(sale.itemInfo))
+  -- Nothing to auction (kept, sent, crafted...): Auctionator's own quantity stays; the badge's cross is the warning,
+  -- posting is never hindered.
+  if amount == nil or amount == 0 or type(field) ~= "table" or type(field.SetNumber) ~= "function" then return end
+  local limit = type(sale.GetPostLimit) == "function" and plain(sale:GetPostLimit()) or nil
+  if amount == "all" then
+    if limit then field:SetNumber(limit) end
+  else
+    field:SetNumber(limit and math.min(amount, limit) or amount)
+  end
+end
+
+-- Auctionator's frames copy these functions when the auction house opens, so they are hooked at login. Neither is
+-- one of Auctionator's public functions: an update may rename them, and then nothing happens here.
+local function hookAuctionator()
+  local sale, item = _G.AuctionatorSaleItemMixin, _G.AuctionatorGroupsViewItemMixin
+  if type(sale) == "table" and type(sale.SetQuantity) == "function" then
+    hooksecurefunc(sale, "SetQuantity", function(self) pcall(setQuantity, self) end)
+  end
+  if type(item) == "table" and type(item.SetItemInfo) == "function" then
+    hooksecurefunc(item, "SetItemInfo", function(self, info) pcall(setBadge, self, info) end)
   end
 end
 
@@ -1242,12 +1356,26 @@ local function coins(copper)
   return table.concat(parts, " ")
 end
 
+-- Sells n pieces of a bigger stack: splits them off onto the cursor and sells what the cursor holds. Returns how
+-- many were sold, 0 when the game did not allow it (the pieces go back to their stack).
+local function sellPart(bag, slot, n)
+  local split, sellCursor = C_Container and C_Container.SplitContainerItem, _G.SellCursorItem
+  if type(split) ~= "function" or type(sellCursor) ~= "function" or (CursorHasItem and CursorHasItem()) then return 0 end
+  if not pcall(split, bag, slot, n) or not (CursorHasItem and CursorHasItem()) then return 0 end
+  local ok = pcall(sellCursor)
+  if CursorHasItem and CursorHasItem() then
+    if ClearCursor then pcall(ClearCursor) end
+    return 0
+  end
+  return ok and n or 0
+end
+
 local sellToss
 sellToss = function(run)
   if not merchantOpen or (DB and DB.noAutoSell) then return end
   local use = C_Container and C_Container.UseContainerItem
   if type(use) ~= "function" then return end
-  run = run or { stacks = 0, copper = 0, priced = true, tried = {}, worthless = {}, names = {}, sold = {} }
+  run = run or { stacks = 0, copper = 0, priced = true, tried = {}, worthless = {}, names = {}, sold = {}, left = {} }
   local step, more = 0, false
   for _, bag in ipairs(bagIDs()) do
     for slot = 1, try(C_Container.GetContainerNumSlots, bag) or 0 do
@@ -1255,13 +1383,32 @@ sellToss = function(run)
       local id = type(info) == "table" and plain(info.itemID) or nil
       local note = id and noteFor(id)
       local where = bag .. ":" .. slot
-      -- Toss, and what is beyond the amount to keep of an item whose rest is Toss: whole stacks only, as long as
-      -- the amount stays (bags and bank, less what this visit sold already).
-      local surplus = false
-      if type(note) == "table" and note.s == "toss" and type(note.k) == "number" then
-        local have = haveCount(id)
-        local stack = plain(info.stackCount) or 1
-        surplus = have and have - (run.sold[id] or 0) - stack >= note.k
+      -- Toss, and what is beyond the amount to keep of an item whose rest is Toss: exactly that many (bags and
+      -- bank less the amount, counted once at the start of the visit), whole stacks first, then part of one.
+      local surplus, part = false, nil
+      local stack = type(info) == "table" and plain(info.stackCount) or 1
+      if type(note) == "table" and note.d ~= "toss" and note.s == "toss" and type(note.k) == "number" then
+        if run.left[id] == nil then
+          local have = haveCount(id)
+          run.left[id] = have and math.max(0, have - note.k) or 0
+        end
+        local left = run.left[id]
+        surplus = left >= stack
+        if not surplus and left > 0 then part = left end
+      end
+      if part and plain(info.hasNoValue) then part = nil end     -- named below with the others nobody buys
+      if part and not run.tried[where] and not plain(info.isLocked) and step < SELL_BATCH then
+        run.tried[where] = true
+        step = step + 1
+        local n = sellPart(bag, slot, part)
+        if n > 0 then
+          run.stacks = run.stacks + 1
+          run.left[id] = run.left[id] - n
+          local price = plain((select(11, try(C_Item and C_Item.GetItemInfo, id))))
+          if type(price) == "number" then run.copper = run.copper + price * n else run.priced = false end
+        end
+      elseif part and not run.tried[where] then
+        more = true
       end
       if type(note) == "table" and (note.d == "toss" or surplus) and not run.tried[where] and not plain(info.isLocked) then
         local price = plain((select(11, try(C_Item and C_Item.GetItemInfo, id))))
@@ -1279,6 +1426,7 @@ sellToss = function(run)
           if pcall(use, bag, slot) then
             run.stacks = run.stacks + 1
             run.sold[id] = (run.sold[id] or 0) + (plain(info.stackCount) or 1)
+            if run.left[id] then run.left[id] = run.left[id] - (plain(info.stackCount) or 1) end
             if type(price) == "number" then
               run.copper = run.copper + price * (plain(info.stackCount) or 1)
             else
@@ -1453,6 +1601,7 @@ function handlers.PLAYER_LOGIN()
   end
   if not DB.hideButton then makeButton():Show() end
   pcall(hookTooltips)
+  if hooksecurefunc then pcall(hookAuctionator) end
   if hooksecurefunc and HandleModifiedItemClick then
     pcall(hooksecurefunc, "HandleModifiedItemClick", function(link) pcall(onModifiedItemClick, link) end)
   end

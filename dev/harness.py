@@ -33,7 +33,12 @@ function print(...) io.write("[chat] ", table.concat({...}, " "), "\n") end
 SlashCmdList = {}
 MODHOOKS = {}
 function HandleModifiedItemClick(link) end
-function hooksecurefunc(name, fn) if name == "HandleModifiedItemClick" then MODHOOKS[#MODHOOKS+1] = fn end end
+function hooksecurefunc(name, fn, post)
+  if type(name) == "table" then        -- hooksecurefunc(table, "method", fn)
+    local t, m, orig = name, fn, name[fn]
+    t[m] = function(...) local r = { orig(...) }; post(...); return unpack(r) end
+  elseif name == "HandleModifiedItemClick" then MODHOOKS[#MODHOOKS+1] = fn end
+end
 function MODCLICK(link) MODHOOKS[#MODHOOKS](link) end
 -- Merchant: a buyback list that holds at most 12 sold items, and the confirm dialog.
 BUYBACK, POPUPS, StaticPopupDialogs = {}, {}, {}
@@ -223,6 +228,10 @@ Auctionator = { API = { v1 = {
   GetAuctionAgeByItemLink = function(caller, link) return nil end,
   GetVendorPriceByItemID = function(caller, id) if id == 2592 then return 0.8 end end,
 } } }
+-- Auctionator's selling tab (not public): the sale form sets a quantity, the bag list shows items.
+AuctionatorSaleItemMixin = { SetQuantity = function(self) self.Quantity:SetNumber(self:GetPostLimit()) end,
+  GetPostLimit = function(self) return self.itemInfo.count end }
+AuctionatorGroupsViewItemMixin = { SetItemInfo = function(self, info) self.itemInfo = info end }
 BagBoardNotes = type(BagBoardNotes) == "table" and BagBoardNotes or {}
 BagBoardNotes.priceIDs = BagBoardNotes.priceIDs or { 2589, 2592, 4306, 2996 }
 BagBoardNotes.recipeItems = BagBoardNotes.recipeItems or { 13947, 13948, 13949 }
@@ -295,6 +304,11 @@ SlashCmdList["BAGBOARD"]("guard")
 fire("MERCHANT_CLOSED")
 -- Selling from a bag slot, as the addon does after "Sell it". The stack leaves the bag; a buyback does not put it back in this mock.
 C_Container.UseContainerItem = function(bag, slot) local s = BAGS[bag][slot]; USED = bag .. "/" .. slot; BAGS[bag][slot] = false; sell(s[1], s[2]) end
+CURSOR = nil
+C_Container.SplitContainerItem = function(bag, slot, n) local s = BAGS[bag][slot]; s[2] = s[2] - n; CURSOR = { s[1], n, bag, slot } end
+function CursorHasItem() return CURSOR ~= nil end
+function SellCursorItem() local c = CURSOR; CURSOR = nil; sell(c[1], c[2]) end
+function ClearCursor() if CURSOR then local s = BAGS[CURSOR[3]][CURSOR[4]]; s[2] = s[2] + CURSOR[2]; CURSOR = nil end end
 -- "Sell it" sells the bought-back stack again by itself; "Sell and unmark" also removes the decision.
 fire("MERCHANT_SHOW"); local n = #BUYBACK
 sell(4306, 3)
@@ -372,14 +386,45 @@ BagBoardNotes.chars[key][2453] = { d = "keep", k = 6, s = "toss" }
 POPUPS = {}
 fire("MERCHANT_SHOW"); runTimers(2)
 expect("beyond the amount to keep: one stack sold, no question", GetItemCount(2453, true) == 6 and #POPUPS == 0)
+fire("MERCHANT_CLOSED")
+BAGS[1][7] = {2453, 20}; BAGS[1][8] = false
+BagBoardNotes.chars[key][2453] = { d = "keep", k = 5, s = "toss" }
+fire("MERCHANT_SHOW"); runTimers(2)
+expect("exactly the rest is sold, part of a stack too", GetItemCount(2453, true) == 5 and #POPUPS == 0 and CURSOR == nil)
+for _, bag in pairs(BAGS) do for i, st in ipairs(bag) do if st and st[1] == 2453 then bag[i] = false end end end
+BAGS[1][7], BAGS[1][8] = {2453, 20}, {2453, 6}
+BagBoardNotes.chars[key][2453] = { d = "keep", k = 6, s = "toss" }
+-- Auctionator: the badge and the quantity, for an item with 26 carried (bags) and 6 to keep, the rest to auction.
+BagBoardNotes.chars[key][2453].s = "auction"
+local sale = { Quantity = { SetNumber = function(self, n) self.n = n end }, itemInfo = { itemKey = { itemID = 2453 }, count = GetItemCount(2453) } }
+setmetatable(sale, { __index = AuctionatorSaleItemMixin })
+sale:SetQuantity()
+expect("Auctionator posts what is beyond the amount", sale.Quantity.n == GetItemCount(2453, true) - 6)
+BagBoardNotes.chars[key][2453].s = "toss"
+sale:SetQuantity()
+expect("Auctionator keeps its own quantity where nothing goes to auction", sale.Quantity.n == sale.itemInfo.count)
+local function widget() return setmetatable({}, { __index = function() return function() end end }) end
+local texture = nil
+local button = { CreateTexture = function() texture = widget(); texture.SetTexture = function(self, t) self.t = t end; return texture end,
+  CreateFontString = function() local f = widget(); f.SetText = function(self, t) self.text = t end; return f end }
+setmetatable(button, { __index = AuctionatorGroupsViewItemMixin })
+BagBoardNotes.chars[key][2453].s = "auction"
+button:SetItemInfo({ itemKey = { itemID = 2453 }, itemCount = GetItemCount(2453) })
+expect("the badge: a coin and how many", texture and texture.t:find("GoldIcon") and button.bagboardCount.text == tostring(GetItemCount(2453, true) - 6))
+BagBoardNotes.chars[key][2453] = { d = "forever" }
+button:SetItemInfo({ itemKey = { itemID = 2453 }, itemCount = GetItemCount(2453) })
+expect("the badge: a cross for what is kept", texture.t:find("Pass"))
+BagBoardNotes.chars[key][2453] = { d = "keep", k = 6, s = "toss" }
+for _, bag in pairs(BAGS) do for i, st in ipairs(bag) do if st and st[1] == 2453 then bag[i] = false end end end
+BAGS[1][7] = {2453, 6}         -- as the tests below expect
 BagBoardNotes.chars[key][2453].k = 2
 lines = {}
 HOOKS[1](tip, { id = 2453 })
-expect("the tooltip names the amount and what to sell", lines[1] == "BagBoard: Keep 2 of 6" and lines[2] == "Sell 4 to a merchant")
+expect("the tooltip names the amount and what to sell", lines[1] == "BagBoard" and lines[2] == "Sell 4 at Merchant" and lines[3] == "Keep 2")
 BagBoardNotes.chars[key][3356] = { d = "keep", k = 10, s = "auction" }
 lines = {}
 HOOKS[1](tip, { id = 3356 })
-expect("the tooltip splits bags and bank", lines[1] == "BagBoard: Keep 10 of 40 (bags 0, bank 40)" and lines[2] == "Sell 30 at the auction house")
+expect("the tooltip counts the bank too", lines[1] == "BagBoard" and lines[2] == "Sell 30 as Auction" and lines[3] == "Keep 10")
 BagBoardNotes.chars[key][3356] = nil
 fire("MERCHANT_CLOSED")
 BagBoardNotes.chars[key][2453] = nil
@@ -389,17 +434,50 @@ expect("/bb clear for the item under the mouse", edits[4306] and edits[4306].d =
 lines = {}
 HOOKS[1](tip, { id = 4306 }); HOOKS[1](tip, { id = 2589 })
 print("tooltip lines after changes: " .. table.concat(lines, " || "))
-expect("tooltips follow the changes", #lines == 1 and lines[1] == "BagBoard: Merchant")
+expect("tooltips follow the changes", #lines == 2 and lines[1] == "BagBoard" and lines[2] == "Merchant")
 lines = {}
 BagBoardNotes.chars[key][5075] = { d = "toss" }      -- no merchant buys it
 HOOKS[1](tip, { id = 5075 })
 BagBoardNotes.chars[key][5075] = nil
-expect("an item nobody buys reads Destroy", lines[1] == "BagBoard: Destroy")
+expect("an item nobody buys reads Destroy", lines[2] == "Destroy")
 lines = {}
 BagBoardNotes.chars[key][5075] = { d = "craft", c = "Schattenöl" }
 HOOKS[1](tip, { id = 5075 })
 BagBoardNotes.chars[key][5075] = nil
-expect("a Craft item names its product", lines[1] == "BagBoard: Craft Schattenöl")
+expect("a Craft item names its product", lines[2] == "Craft Schattenöl")
+lines = {}
+BagBoardNotes.chars[key][5075] = { d = "twink", t = "Olpheer", k = 3, s = "toss" }
+HOOKS[1](tip, { id = 5075 })
+BagBoardNotes.chars[key][5075] = nil
+expect("a Twink names amount and receiver, the rest nobody buys reads Destroy", lines[1] == "BagBoard" and lines[2] == "Destroy 4" and lines[3] == "Send 3 to Olpheer")
+lines = {}
+BagBoardNotes.chars[key][5075] = { d = "keep", k = 7, s = "toss" }
+HOOKS[1](tip, { id = 5075 })
+BagBoardNotes.chars[key][5075] = nil
+expect("an amount covering everything is not shown", #lines == 2 and lines[2] == "Keep")
+lines = {}
+BagBoardNotes.chars[key][5075] = { d = "keep", k = 5 }
+HOOKS[1](tip, { id = 5075 })
+BagBoardNotes.chars[key][5075] = nil
+expect("a rest without a price says so", lines[2] == "Sell 2, unknown price" and lines[3] == "Keep 5")
+lines = {}
+BagBoardNotes.chars[key][5075] = { d = "keep", n = "Skill Kochkunst", f = { craft = "Tüpfelgelbschwanz", learned = true,
+  eat = { { "Olpheer", 0, true }, { "Mortelle", 10, false } } } }
+HOOKS[1](tip, { id = 5075 })
+BagBoardNotes.chars[key][5075] = nil
+expect("the food plan: cook, keep to consume, send", table.concat(lines, "|") ==
+  "BagBoard|Craft Tüpfelgelbschwanz|Keep to Consume|Send to Mortelle (in 10 lvl)|Skill Kochkunst")
+lines = {}
+BagBoardNotes.chars[key][5075] = { d = "twink", t = "Mortelle", f = { eat = { { "Mortelle", 0, false } } } }
+HOOKS[1](tip, { id = 5075 })
+BagBoardNotes.chars[key][5075] = nil
+expect("a dish for another character", table.concat(lines, "|") == "BagBoard|Send to Mortelle")
+lines = {}
+BagBoardNotes.chars[key][5075] = { d = "craft", c = "Tüpfelgelbschwanz", f = { craft = "Tüpfelgelbschwanz", learned = true, dish = 4593,
+  eat = { { "Mortelle", 10, false } } } }
+HOOKS[1](tip, { id = 4593 })
+BagBoardNotes.chars[key][5075] = nil
+expect("a dish cooked since the last reload shows who eats it", table.concat(lines, "|") == "BagBoard|Send to Mortelle (in 10 lvl)")
 MENU = nil
 MenuUtil = { CreateContextMenu = function(owner, build)
   MENU = {}

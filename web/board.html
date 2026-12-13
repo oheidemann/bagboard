@@ -726,7 +726,7 @@ function applyChanges(notes, changes) {
     if (!c.remove) for (const f of NOTE_FIELDS) if (f in c) next[f] = c[f];
     for (const f of NOTE_FIELDS) if (!next[f]) delete next[f];
     if (next.a === "auto" && !next.d) delete next.a;
-    if (next.d !== "keep" && next.d !== "twink") { delete next.k; delete next.s; }
+    if (!hasAmount(next.d)) { delete next.k; delete next.s; }
     if (next.d !== "craft") delete next.c;
     if (!next.d && !next.r && !next.a && !next.n) delete bucket[c.id]; else bucket[c.id] = next;
   }
@@ -2045,9 +2045,11 @@ function renderCraft() {
     const product = `<a class="name ${m.quality != null ? "q" + m.quality : ""}" href="${WOWHEAD}item=${r.makes}" ${tip}>${esc(name)}</a>
       <div class="sub">${esc(prof)} · <a class="recipelink" href="${WOWHEAD}spell=${r.id}" ${noTip}>${esc(r.name === name ? "recipe" : r.name)}</a> · <button type="button" class="linkish" data-plan="${r.id}" ${m.steps.length ? `title="${esc(stepsTip(m))}"` : ""}>plan${m.steps.length ? " (" + (m.steps.length + 1) + " steps)" : ""}</button></div>`;
     const each = m.n > 1 ? "@ " + money(Math.floor(m.net / m.n)) : "";
-    const price = !m.net ? `<span class="sub" title="No auction or merchant price">no price</span>`
+    const sells = !m.net ? `<span class="sub" title="No auction or merchant price">no price</span>`
       : `<span title="${esc(sellTip(m))}">${m.market && !m.toMerchant ? "≈ " : ""}${esc(money(m.net))}</span>` +
         ((m.bound || m.toMerchant || each) ? `<div class="sub">${esc([m.bound ? "soulbound" : "", m.bound || m.toMerchant ? "merchant" : "", each].filter(Boolean).join(", "))}</div>` : "");
+    // the Umbral Market link as in the board's Auction column, for products that can be traded
+    const price = m.bound ? sells : `<div class="auc">${umbralLink(r.makes, name)}<div>${sells}</div></div>`;
     const buyAll = m.buyAll == null ? `<span class="sub" title="A material has no price">?</span>` : esc(money(m.buyAll) || "0c");
     const signed = (v, tip) => v == null ? `<span class="sub" title="A material has no price">?</span>` : `<span class="${v < 0 ? "loss" : "gain"}"${tip ? ` title="${esc(tip)}"` : ""}>${esc(signedMoney(v))}</span>`;
     const costOf = (x, tip) => `<span title="${esc(x.unknown ? "A material has no price" : tip)}" class="${x.unknown ? "sub" : ""}">${x.unknown ? (x.buyCost ? esc(money(x.buyCost)) + " + ?" : "?") : esc(money(x.buyCost) || "0c")}</span>`;
@@ -2698,10 +2700,13 @@ function umbralUrl(id) {
   const faction = /^(horde|alliance)$/i.test(c.faction || "") ? c.faction.toLowerCase() : "neutral";
   return `https://umbralmarket.com/forever/item/${id}?region=${encodeURIComponent(region)}&set=${set}&faction=${faction}`;
 }
+function umbralLink(id, name) {
+  return `<a class="market" href="${umbralUrl(id)}" target="_blank" rel="noopener" title="Open on Umbral Market: prices and their history" aria-label="${esc(name)} on Umbral Market">↗</a>`;
+}
 function auctionHtml(row, c) {
   const it = row.it, n = row.inBags + row.inBank;
   if (it.bound) return "";      // soulbound items cannot be auctioned
-  const arrow = `<a class="market" href="${umbralUrl(row.id)}" target="_blank" rel="noopener" title="Open on Umbral Market: prices and their history" aria-label="${esc(it.name)} on Umbral Market">↗</a>`;
+  const arrow = umbralLink(row.id, it.name);
   const price = !it.auction ? `<span class="sub">${c.auctionator ? "no price" : ""}</span>`
     : n > 1 ? `<span title="For all ${n}">${esc(money(row.auction))}</span><div class="sub" title="For one">@ ${esc(money(it.auction))}</div>`
     : esc(money(it.auction));
@@ -2746,12 +2751,14 @@ const shownLabel = (d, it) => shownAs(d, it) === "destroy" ? "Destroy" : (DECISI
 // In the decision dialog, for Keep and Twink: how many. Changing the amount makes the decision the player's.
 function amountField(id, it, nt, have) {
   return `<span class="amount"><input type="number" id="decide-k" min="1" step="1" data-role="amount" value="${esc(nt.k || "")}" placeholder="all"
-    title="How many to ${nt.d === "twink" ? "send" : "keep"}; empty: all"><span class="sub">of ${have}${nt.k !== undefined && nt.k !== "" && +nt.k > have
-      ? ` carried: all ${nt.d === "twink" ? "sent" : "kept"}, ${nt.k - have} short` : ""}</span></span>`;
+    title="How many to ${nt.d === "twink" ? "send" : nt.d === "craft" ? "craft with" : "keep"}; empty: all"><span class="sub">of ${have}${nt.k !== undefined && nt.k !== "" && +nt.k > have
+      ? ` carried: all ${nt.d === "twink" ? "sent" : nt.d === "craft" ? "used" : "kept"}, ${nt.k - have} short` : ""}</span></span>`;
 }
+// The decisions that can have an amount (k) and a rest beyond it (s).
+function hasAmount(d) { return d === "keep" || d === "twink" || d === "craft"; }
 // What becomes of the rest beyond the amount: [where, how many] or null.
 function restOf(nt, have) {
-  return nt.k !== undefined && nt.k !== "" && (nt.d === "keep" || nt.d === "twink") && nt.s && have > +nt.k ? [nt.s, have - nt.k] : null;
+  return nt.k !== undefined && nt.k !== "" && hasAmount(nt.d) && nt.s && have > +nt.k ? [nt.s, have - nt.k] : null;
 }
 const REST_WHERE = { auction: "at the auction house", toss: "to a merchant" };
 // On a "who can make it" chip, whose colour is the skill-up colour: a check where the recipe is learned, a question
@@ -2786,11 +2793,11 @@ function decisionChip(row, it, nt) {
   const auto = nt.a === "auto" && nt.d, rest = restOf(nt, have);
   if (!nt.d) return `<button type="button" class="dchip none" data-role="decide" title="Decide what to do with ${esc(it.name)}"><span>Decide</span></button>`;
   // An amount only when it leaves some over; one at or above what is carried means all of it.
-  const amount = nt.k !== undefined && nt.k !== "" && (nt.d === "keep" || nt.d === "twink") && +nt.k < have ? `${nt.k}/${have}` : "";
-  const wanted = nt.k !== undefined && nt.k !== "" && +nt.k > have && (nt.d === "keep" || nt.d === "twink") ? ` (${nt.k} wanted, ${nt.k - have} missing)` : "";
+  const amount = nt.k !== undefined && nt.k !== "" && hasAmount(nt.d) && +nt.k < have ? `${nt.k}/${have}` : "";
+  const wanted = nt.k !== undefined && nt.k !== "" && +nt.k > have && hasAmount(nt.d) ? ` (${nt.k} wanted, ${nt.k - have} missing)` : "";
   const text = nt.d === "twink" ? [nt.t || "Which twink?", amount].filter(Boolean).join(" · ")
-    : nt.d === "craft" ? craftLabel(nt, row.id) : [label, amount].filter(Boolean).join(" ");
-  const verb = nt.d === "craft" ? `Make ${craftLabel(nt, row.id)} of it` : nt.d === "twink" ? `Send ${amount ? nt.k + " of " + have : "all"} to ${nt.t || "a twink not chosen yet"}`
+    : nt.d === "craft" ? [craftLabel(nt, row.id), amount].filter(Boolean).join(" · ") : [label, amount].filter(Boolean).join(" ");
+  const verb = nt.d === "craft" ? `Make ${craftLabel(nt, row.id)} of ${amount ? nt.k + " of " + have : "it"}` : nt.d === "twink" ? `Send ${amount ? nt.k + " of " + have : "all"} to ${nt.t || "a twink not chosen yet"}`
     : nt.d === "keep" && amount ? `Keep ${nt.k} of ${have}` : nt.d === "keep" ? `Keep all ${have}` : label;
   const reason = (state.reasons[state.charKey] || {})[row.id];
   const why = auto ? "Recommended: " + (reason || DECISION_HINTS[look]) : choiceOf(nt.d) === "sell" && reason ? "Your decision to sell; " + reason : "";
@@ -2838,7 +2845,7 @@ function renderDecide() {
   $("decide-twink-box").innerHTML = nt.d === "twink" ? twinkSelect(row.id, it, nt) : "";
   $("decide-recipe").hidden = nt.d !== "craft";
   $("decide-recipe-box").innerHTML = nt.d === "craft" ? recipeSelect(row.id, nt) : "";
-  $("decide-amount").hidden = nt.d !== "keep" && nt.d !== "twink";
+  $("decide-amount").hidden = !hasAmount(nt.d);
   $("decide-amount-box").innerHTML = !$("decide-amount").hidden ? amountField(row.id, it, nt, have) : "";
   $("decide-rest").textContent = rest ? `The other ${rest[1]}: sell ${REST_WHERE[rest[0]]}.` : nt.s && !$("decide-amount").hidden ? (nt.k !== undefined && nt.k !== "" ? `Nothing to sell; above ${nt.k}: sell ${REST_WHERE[nt.s]}.` : `Beyond the amount: sell ${REST_WHERE[nt.s]}.`) : "";
   placeDecide();
