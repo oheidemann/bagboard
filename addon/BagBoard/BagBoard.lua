@@ -107,6 +107,9 @@ local UNITS = {
   char = { "name", "realm", "class", "classFile", "race", "faction", "locale", "ruleset", "region", "bags", "slots",
            "free", "equipped", "items", "questLog", "skills", "talents", "level", "money", "questie", "auctionator",
            "addonVersion", "addonBuild", "updated" },
+  -- Read only while the bank is open: its contents, slots, when it was read, and what its items are (bankItems,
+  -- as items describes them then), so that the helper can describe them when a newer char unit does not.
+  bank = { "bank", "bankSlots", "bankFree", "bankUpdated", "bankItems" },
 }
 
 local JSON_ESCAPES = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
@@ -1048,9 +1051,10 @@ local function scan()
     for itemID in pairs(counts or {}) do
       if not items[itemID] then
         local s = seen[itemID]
-        if not s and old[itemID] then
+        local was = old[itemID] or (type(C.bankItems) == "table" and C.bankItems[itemID])
+        if not s and type(was) == "table" then
           -- Bank item while the bank is closed: keep what was seen at the bank.
-          s = { link = old[itemID].link, bound = old[itemID].bound, questItem = old[itemID].questItem }
+          s = { link = was.link, bound = was.bound, questItem = was.questItem }
         end
         items[itemID] = describeItem(itemID, s)
       end
@@ -1065,6 +1069,12 @@ local function scan()
     if item and (item.bind == 1 or item.bind == 2) then item.bound = true end
   end
   C.items = items
+  if bankOpen then
+    local bankItems = {}
+    for itemID in pairs(C.bank or {}) do bankItems[itemID] = items[itemID] end
+    C.bankItems = bankItems
+    stampUnit("bank")
+  end
 
   C.questLog = scanQuestLog()
   C.skills = scanSkills()
