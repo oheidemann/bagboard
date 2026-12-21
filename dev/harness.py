@@ -262,6 +262,24 @@ fire("BANKFRAME_CLOSED")
 fire("TRADE_SKILL_SHOW"); runTimers(3)
 fire("BAG_UPDATE_DELAYED"); runTimers(5)
 SlashCmdList["BAGBOARD"]("")
+do  -- /bb probe: marker lines and long lines through C_Log, then padding, then a marker at logout
+  local logged = {}
+  C_Log = { LogMessage = function(text) logged[#logged+1] = text end }
+  SlashCmdList["BAGBOARD"]("probe")
+  local first = #logged
+  runTimers(1)
+  fire("PLAYER_LOGOUT")
+  local function body(line, kind) return line:match("^BagBoard PROBE %d+%-%d+ " .. kind .. " t=%d+ (.*)$") end
+  local b800, b2000 = body(logged[2], "long800"), body(logged[3], "long2000")
+  local ok = first == 3 and logged[1]:match("^BagBoard PROBE %d+%-%d+ nopad t=%d+$")
+    and b800 and #b800 == 800 and b800:sub(-4) == "#END" and b800:find("Größe", 1, true) and b800:find("|cff", 1, true)
+    and b2000 and #b2000 == 2000 and b2000:sub(-4) == "#END"
+    and logged[4]:match("^BagBoard PROBE %d+%-%d+ padded t=%d+$") and #logged[5] == 4000 and #logged[29] == 4000
+    and #logged == 55 and logged[30]:match("^BagBoard PROBE %d+%-%d+ logout t=%d+$") and #logged[55] == 4000
+  print("probe through C_Log: " .. (ok and "ok" or "FAILED"))
+  if not ok then for i = 1, 4 do print(i, logged[i] and logged[i]:sub(1, 160)) end; error("probe") end
+  C_Log = nil
+end
 local lines = {}
 local tip = GameTooltip
 rawset(tip, "AddLine", function(self, text, r, g, b, wrap) lines[#lines+1] = text end)

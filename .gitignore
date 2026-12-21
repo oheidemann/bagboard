@@ -7,3 +7,4 @@ data/
 dist/
 .update/
 .code-review/
+.scratch/

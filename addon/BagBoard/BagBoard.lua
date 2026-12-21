@@ -1229,6 +1229,17 @@ local merchantOpen = false
 local buyback = nil              -- the buyback list as last seen: { "itemID:count", ... }; nil before the first look
 local sellAllowed = {}           -- itemID -> true, until the merchant window closes
 
+-- What the autosell and the guard counted, for finding out why a sale of the rest beyond a Keep amount was
+-- undone (Dec 2026): the last 60 entries in BagBoardDB.sellLog, read after a /reload.
+local function logSale(entry)
+  if not DB then return end
+  if type(DB.sellLog) ~= "table" then DB.sellLog = {} end
+  entry.at = time()
+  entry.gt = GetTime and math.floor(GetTime() * 1000) or nil
+  table.insert(DB.sellLog, entry)
+  while #DB.sellLog > 60 do table.remove(DB.sellLog, 1) end
+end
+
 local function buybackList()
   local n = plain(try(GetNumBuybackItems))
   if type(n) ~= "number" then return nil end
@@ -1270,14 +1281,16 @@ local function sellAgain(data)
   end
 end
 
-local function askSell(id, link, decision, undone, count)
+local function askSell(id, link, decision, undone, count, have, keep)
   local label = DECISION[decision][1]
+  if keep then label = label .. " " .. keep end          -- "Keep 227"
   local name = link or ("item " .. id)
+  local left = have and (" (" .. have .. " left)") or ""
   if not undone then
     out(name .. " is marked \"" .. label .. "\" but was sold. This client offers no way to buy it back from an addon; use the merchant's buyback tab.")
     return
   end
-  out(name .. " is marked \"" .. label .. "\", so the sale was undone.")
+  out(name .. " is marked \"" .. label .. "\"" .. left .. ", so the sale was undone.")
   if type(StaticPopupDialogs) ~= "table" or type(StaticPopup_Show) ~= "function" then
     out("/bb guard switches this off if you do want to sell it.")
     return
@@ -1324,10 +1337,15 @@ local function checkSales()
     local id = ids[i]
     local note = noteFor(id)
     local have = type(note) == "table" and type(note.k) == "number" and haveCount(id)
-    if type(note) == "table" and GUARDED[note.d] and not sellAllowed[id] and not (have and have >= note.k) then
+    local undo = type(note) == "table" and GUARDED[note.d] and not sellAllowed[id] and not (have and have >= note.k)
+    if type(note) == "table" and type(note.k) == "number" then
+      logSale({ e = "guard", id = id, sold = counts[i] or nil, have = have or nil, bags = haveCount(id, true),
+        k = note.k, undo = undo and true or false, entry = i, list = #sigs, before = #old, shift = shift })
+    end
+    if undo then
       local can = type(BuybackItem) == "function"
       if can then pcall(BuybackItem, i) end
-      askSell(id, links[i], note.d, can, counts[i])
+      askSell(id, links[i], note.d, can, counts[i], have or nil, note.k)
     end
   end
 end
@@ -1391,6 +1409,7 @@ sellToss = function(run)
         if run.left[id] == nil then
           local have = haveCount(id)
           run.left[id] = have and math.max(0, have - note.k) or 0
+          logSale({ e = "plan", id = id, have = have, bags = haveCount(id, true), k = note.k, left = run.left[id] })
         end
         local left = run.left[id]
         surplus = left >= stack
@@ -1401,6 +1420,7 @@ sellToss = function(run)
         run.tried[where] = true
         step = step + 1
         local n = sellPart(bag, slot, part)
+        logSale({ e = "part", id = id, want = part, n = n, stack = stack })
         if n > 0 then
           run.stacks = run.stacks + 1
           run.left[id] = run.left[id] - n
@@ -1423,7 +1443,9 @@ sellToss = function(run)
         else
           run.tried[where] = true          -- once per merchant visit, also when the sale did not work
           step = step + 1
-          if pcall(use, bag, slot) then
+          local used = pcall(use, bag, slot)
+          if surplus then logSale({ e = "stack", id = id, n = plain(info.stackCount) or 1, ok = used }) end
+          if used then
             run.stacks = run.stacks + 1
             run.sold[id] = (run.sold[id] or 0) + (plain(info.stackCount) or 1)
             if run.left[id] then run.left[id] = run.left[id] - (plain(info.stackCount) or 1) end
@@ -1453,6 +1475,72 @@ end
 local function sellTossed()
   local ok, err = pcall(sellToss)
   if not ok and DB then DB.lastError = "selling Toss: " .. tostring(err) end
+end
+
+---------------------------------------------------------------------------
+-- /bb probe: does C_Log.LogMessage reach <game>/Logs/General.log, and how fast? A test for a channel from the
+-- game to the helper between two /reloads. Lines read "BagBoard PROBE <token> <kind> t=<epoch>[ <body>]":
+--   nopad    at once, no padding
+--   long800, long2000   at once: a body of exactly that many bytes, with JSON quotes, backslashes, a pipe and
+--            umlauts, ending in "#END", to see whether long lines and such characters arrive whole
+--   padded   10 seconds later, followed by padding: the client buffers about 96 KiB before writing (measured
+--            20 Dec 2026: nothing came out without it), so the padding pushes everything out
+--   (/bb probe nopad stops after these, without padding, to test what a crash loses)
+--   logout   at the next /reload or logout (PLAYER_LOGOUT), followed by padding in the same handler: does the
+--            client still write its buffer then? (Without padding it did not, measured 21 Dec 2026.)
+---------------------------------------------------------------------------
+
+local PROBE_PAD = "BBPAD" .. string.rep("0", 3995)
+local PROBE_PADS = 25
+local probeToken = nil           -- set by /bb probe, for the marker at the next /reload or logout
+
+local function probeBody(size)
+  local head = '{"d":"keep","r":"Gr\195\182\195\159e \\ |cff00ff00 \"\195\164\195\182\195\188\""}'
+  local tail = "#END"
+  local fill = size - #head - #tail
+  local digits = string.rep("0123456789", math.floor(fill / 10) + 1):sub(1, fill)
+  return head .. digits .. tail
+end
+
+local function probeLine(token, kind, body)
+  return string.format("BagBoard PROBE %s %s t=%d", token, kind, time()) .. (body and (" " .. body) or "")
+end
+
+local function probe(noPad)
+  if type(C_Log) ~= "table" or type(C_Log.LogMessage) ~= "function" then
+    out("probe: this client has no C_Log.LogMessage.")
+    return
+  end
+  local token = string.format("%d-%d", time(), math.random(1000, 9999))
+  local ok, err = pcall(C_Log.LogMessage, probeLine(token, "nopad"))
+  if not ok then
+    out("probe: C_Log.LogMessage failed: " .. tostring(err))
+    return
+  end
+  pcall(C_Log.LogMessage, probeLine(token, "long800", probeBody(800)))
+  pcall(C_Log.LogMessage, probeLine(token, "long2000", probeBody(2000)))
+  probeToken = token
+  if noPad then          -- /bb probe nopad: nothing pushes these lines out, for testing what a crash loses
+    out("probe " .. token .. ": lines written, no padding follows. Force-quit the game now to see whether they are lost.")
+    return
+  end
+  out("probe " .. token .. ": first lines written, the padded one follows in 10 seconds.")
+  C_Timer.After(10, function()
+    pcall(C_Log.LogMessage, probeLine(token, "padded"))
+    for _ = 1, PROBE_PADS do pcall(C_Log.LogMessage, PROBE_PAD) end
+    out("probe " .. token .. ": padded line written, with " .. PROBE_PADS .. " lines of padding. "
+      .. "Now /reload or log out: one more line, with padding, tells whether the game still writes its log then.")
+  end)
+end
+
+-- The marker is followed by padding in the same handler (a timer would no longer run): does the client still
+-- write its buffer while the interface shuts down? Without padding (0.10.8) it did not, until the next login or
+-- quitting the game.
+local function probeAtLogout()
+  if probeToken and type(C_Log) == "table" and type(C_Log.LogMessage) == "function" then
+    pcall(C_Log.LogMessage, probeLine(probeToken, "logout"))
+    for _ = 1, PROBE_PADS do pcall(C_Log.LogMessage, PROBE_PAD) end
+  end
 end
 
 ---------------------------------------------------------------------------
@@ -1487,6 +1575,8 @@ SlashCmdList["BAGBOARD"] = function(msg)
   elseif msg == "show" then
     DB.hideButton = nil
     makeButton():Show()
+  elseif msg == "probe" or msg == "probe nopad" then
+    probe(msg == "probe nopad")
   else
     local n = 0
     for _ in pairs((C and C.items) or {}) do n = n + 1 end
@@ -1613,6 +1703,7 @@ end
 
 -- No scan at PLAYER_LOGOUT: the client has already dropped the character's data by then, and the scan
 -- replaced a good one with empty bags. The scans after each change keep the saved data current.
+function handlers.PLAYER_LOGOUT() probeAtLogout() end
 
 function handlers.BANKFRAME_OPENED() bankOpen = true; requestScan() end
 function handlers.BANKFRAME_CLOSED() bankOpen = false end
