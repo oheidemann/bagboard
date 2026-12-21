@@ -627,9 +627,11 @@ end
 -- age = { [itemID] = days since Auctionator saw it }, v = { [itemID] = copper at a merchant },
 -- stamps = { [itemID] = { at, session, seq } } }. Auctionator learns the merchant prices when a merchant window is
 -- open (items in unlimited supply only, per piece, can be a fraction).
--- Each price is a keyed fact (docs/stream.md): an item read now (an auction or a merchant price) gets its values and
--- a stamp of its own and goes into the stream as a price record, many items to a record; an item with nothing read
--- keeps what it had. A table without stamps (written by an older addon) keeps its prices, stamped with its scan time.
+-- Each price is a keyed fact (docs/stream.md): an item read now (an auction or a merchant price) whose values differ
+-- from the table's gets them and a stamp of its own and goes into the stream as a price record, many items to a
+-- record; an item read with the same values, or with nothing read, keeps what it had, stamp included, so that a
+-- login sends nothing until Auctionator learns something new (at the auction house, or a day later the ages).
+-- A table without stamps (written by an older addon) keeps its prices, stamped with its scan time.
 local function priceKey()
   local realm = (C and C.realm) or ""
   return (realm ~= "" and (realm .. " ") or "") .. ((C and C.faction) or "")
@@ -662,9 +664,11 @@ local function scanPrices()
       local price, days = auctionPrice(itemID)
       local vendor = plain(try(api.GetVendorPriceByItemID, ADDON, itemID))
       vendor = type(vendor) == "number" and vendor > 0 and math.floor(vendor * 100 + 0.5) / 100 or nil
-      if price or vendor then
-        house.p[itemID], house.age[itemID], house.v[itemID] = price, price and days or nil, vendor
-        rows[#rows + 1] = { itemID, { p = price, age = price and days or nil, v = vendor } }
+      days = price and days or nil
+      if (price or vendor)
+          and (house.p[itemID] ~= price or house.age[itemID] ~= days or house.v[itemID] ~= vendor) then
+        house.p[itemID], house.age[itemID], house.v[itemID] = price, days, vendor
+        rows[#rows + 1] = { itemID, { p = price, age = days, v = vendor } }
       end
     end
   end

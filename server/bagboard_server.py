@@ -1677,10 +1677,11 @@ class FactKind:
     (the table's own shape), and it names every key found in any of them, one observation each. The newest reading
     replaces the key in every one of those maps (where it lacks the field, the key goes from that map); other keys
     stay. In the snapshot the stamp is table[stamps][key]; without one the fallback table[fallback] (when the whole
-    table was last read), before every session of that second. With floor, a stamp older than the fallback counts
-    as the fallback too (an older addon that rewrites the table's values but keeps the stamps it does not write);
-    without, the table keeps keys not read again with their own older stamps. With newest, that field of the merged
-    table is set to the newest stamp's at merged into it (the page's "as of")."""
+    table was last read), before every session of that second; a key the snapshot has neither a stamp nor a value
+    for was not read there, so the stream's copy stays (a price only another client read). With floor, a stamp
+    older than the fallback counts as the fallback too (an older addon that rewrites the table's values but keeps the
+    stamps it does not write); without, the table keeps keys not read again with their own older stamps. With newest,
+    that field of the merged table is set to the newest stamp's at merged into it (the page's "as of")."""
 
     def __init__(self, kind, container, key, values, stamps="stamps", fallback="at", floor=True, newest=None):
         self.kind, self.container, self.key, self.values = kind, container, key, dict(values)
@@ -1706,8 +1707,11 @@ class FactKind:
         if not isinstance(node, dict):
             return None
         stamps = node.get(self.stamps)
-        return stamp_or_fallback(stamps.get(address[-1]) if isinstance(stamps, dict) else None, node.get(self.fallback),
-                              self.floor)
+        stamp = stamps.get(address[-1]) if isinstance(stamps, dict) else None
+        if stamp is None and not any(isinstance(node.get(name), dict) and address[-1] in node[name]
+                                     for name in self.values.values()):
+            return None     # the snapshot has nothing of this key: it did not read it (another client did)
+        return stamp_or_fallback(stamp, node.get(self.fallback), self.floor)
 
     def put(self, merged, address, value, stamp):
         path, key = address[:-1], address[-1]

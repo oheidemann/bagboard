@@ -92,6 +92,34 @@ class PricesAreLive(PriceTest):
         self.assertEqual((house["p"]["4299"], house["age"]["4299"], house["v"]["4299"]), (4299 * 137, 9, 614.14))
         self.assertNotIn("2000", house["v"])
 
+    def price_records(self):
+        return [line for line in self.scratch.log_lines() if " price " in line and "BagBoard/1 " in line]
+
+    def test_only_prices_that_changed_are_sent(self):
+        helper = self.start_helper()
+        self.game.start()
+        self.game.run(IDS)
+        self.game.run(auctionator({4306: 1234, 2996: 50}, vendor={2592: 0.8}))
+        self.game.advance(15)                               # the lookup eight seconds after login
+        self.wait_price(helper, 4306, 1234)
+        self.assertEqual(len(self.price_records()), 1)
+        self.game.reload()                                  # Auctionator knows the same: nothing to send
+        self.game.run(IDS)
+        self.game.run(auctionator({4306: 1234, 2996: 50}, vendor={2592: 0.8}))
+        self.game.advance(15)
+        self.assertEqual(len(self.price_records()), 1)
+        self.sync_prices(self.game, {4306: 1300, 2996: 50}, vendor={2592: 0.8})   # one price changed
+        self.wait_price(helper, 4306, 1300)
+        records = self.price_records()
+        self.assertEqual(len(records), 2)
+        self.assertIn('"4306"', records[-1])
+        self.assertNotIn('"2996"', records[-1])
+        self.assertNotIn('"2592"', records[-1])
+        self.sync_prices(self.game, {4306: 1300, 2996: 50}, vendor={2592: 0.8}, age=4)   # a day later: ages moved
+        helper.wait_for(lambda: (self.house(helper).get("age") or {}).get("2996") == 4 or None)
+        self.assertEqual(len(self.price_records()), 3)
+        self.assertEqual((self.price(helper, 4306), self.price(helper, 2996)), (1300, 50))
+
     def test_a_price_nobody_reads_again_stays(self):
         helper = self.start_helper()
         self.game.start()
@@ -126,13 +154,13 @@ class TwoClients(PriceTest):
         self.wait_price(helper, 2589, 77)
         self.assertEqual((self.price(helper, 4306), self.price(helper, 2996)), (100, 200))
         behind.advance(200)
-        self.sync_prices(behind, {4306: 300, 2589: 77})     # now read after the first client's
-        self.wait_price(helper, 4306, 300)
+        self.sync_prices(behind, {4306: 310, 2589: 77})     # now changed, after the first client's reading
+        self.wait_price(helper, 4306, 310)
         self.game.logout()                                  # its snapshot has its own, older price of 4306
         helper.wait_for(lambda: os.path.exists(self.scratch.saved()))
         time.sleep(2.5)
         self.assertEqual((self.price(helper, 4306), self.price(helper, 2996), self.price(helper, 2589)),
-                         (300, 200, 77))
+                         (310, 200, 77))
 
 
 class OlderAddon(PriceTest):
