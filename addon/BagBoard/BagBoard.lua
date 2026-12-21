@@ -94,7 +94,9 @@ local UNIT_WAIT = 30             -- a unit goes out within this many seconds of 
 local PAD_GAP = 2                -- seconds between two paddings at least
 local PART_BYTES = 1600          -- payload bytes per line at most (lines of 2,000 bytes arrived whole, Dec 2026)
 -- pending: records not written yet ({kind, session, seq, payload}); units: the pending record of each unit kind, which
--- a later reading of that unit replaces; sent: records written; lastPad, flushAt (GetTime), lastWrite (time()).
+-- a later reading of that unit replaces; sent: records written; lastSeq: the seq of the last record written (each
+-- record names it as prev, so that the helper can tell a lost line from a seq that was never written);
+-- lastPad, flushAt (GetTime), lastWrite (time()).
 local stream = { pending = {}, units = {}, sent = 0 }
 
 -- The units: the fields of this character's table (BagBoardDB.chars[character]) that one reading sets, sent and
@@ -105,6 +107,9 @@ local UNITS = {
   char = { "name", "realm", "class", "classFile", "race", "faction", "locale", "ruleset", "region", "bags", "slots",
            "free", "equipped", "items", "questLog", "skills", "talents", "level", "money", "questie", "auctionator",
            "addonVersion", "addonBuild", "updated" },
+  -- Read only while the bank is open: its contents, slots, when it was read, and what its items are (bankItems,
+  -- as items describes them then), so that the helper can describe them when a newer char unit does not.
+  bank = { "bank", "bankSlots", "bankFree", "bankUpdated", "bankItems" },
 }
 
 local JSON_ESCAPES = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
@@ -187,6 +192,8 @@ local function flush(force)
   if not canLog() then return end
   table.sort(records, function(a, b) return a.seq < b.seq end)
   for _, r in ipairs(records) do
+    r.payload.prev = stream.lastSeq or 0
+    stream.lastSeq = r.seq
     for _, line in ipairs(recordLines(r)) do pcall(C_Log.LogMessage, line) end
   end
   for _ = 1, PAD_LINES do pcall(C_Log.LogMessage, PAD_LINE) end
@@ -283,8 +290,19 @@ end
 local function startSession(version, build)
   DB.session = string.format("%d-%04x", time(), math.random(0, 65535))
   DB.seq = 0
-  stream.pending, stream.units, stream.sent = {}, {}, 0
+  stream.pending, stream.units, stream.sent, stream.lastSeq, stream.lastWrite = {}, {}, 0, nil, nil
   emit("start", { v = version, b = build })
+end
+
+-- One line for /bb: the session, the records written and when the last batch was.
+local function streamStatus()
+  if not canLog() then return "stream off: this game has no C_Log, the page gets the data at the next /reload or logout." end
+  if not (DB and DB.session) then return "stream: no session yet." end
+  local line = "stream: session " .. DB.session .. ", " .. stream.sent .. (stream.sent == 1 and " record" or " records") .. " sent"
+  if not stream.lastWrite then return line .. ", nothing written yet." end
+  local age = math.max(0, time() - stream.lastWrite)
+  return line .. ", last write " .. (age < 120 and (age .. " s") or age < 7200 and (math.floor(age / 60) .. " min")
+    or (math.floor(age / 3600) .. " h")) .. " ago."
 end
 
 -- At PLAYER_LOGOUT, in the handler itself: everything pending, the end record (sent: how many records the session
@@ -1102,9 +1120,10 @@ local function scan()
     for itemID in pairs(counts or {}) do
       if not items[itemID] then
         local s = seen[itemID]
-        if not s and old[itemID] then
+        local was = old[itemID] or (type(C.bankItems) == "table" and C.bankItems[itemID])
+        if not s and type(was) == "table" then
           -- Bank item while the bank is closed: keep what was seen at the bank.
-          s = { link = old[itemID].link, bound = old[itemID].bound, questItem = old[itemID].questItem }
+          s = { link = was.link, bound = was.bound, questItem = was.questItem }
         end
         items[itemID] = describeItem(itemID, s)
       end
@@ -1119,6 +1138,12 @@ local function scan()
     if item and (item.bind == 1 or item.bind == 2) then item.bound = true end
   end
   C.items = items
+  if bankOpen then
+    local bankItems = {}
+    for itemID in pairs(C.bank or {}) do bankItems[itemID] = items[itemID] end
+    C.bankItems = bankItems
+    stampUnit("bank")
+  end
 
   C.questLog = scanQuestLog()
   C.skills = scanSkills()
@@ -1847,6 +1872,7 @@ SlashCmdList["BAGBOARD"] = function(msg)
     if DB and DB.lastError then out("last error: " .. DB.lastError) end
     local version, build = addonVersion()
     out("version " .. (version or "?") .. (build and (", build " .. build) or ", no build stamp"))
+    out(streamStatus())
     local changed = 0
     for _ in pairs(myEdits() or {}) do changed = changed + 1 end
     if changed > 0 then

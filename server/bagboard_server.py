@@ -798,10 +798,11 @@ SNAPSHOT = (None, None) # the saved file as last read: ((path, mtime), BagBoardD
 class GameState:
     """The addon's data as the helper knows it. db: BagBoardDB as parse_saved() reads it (dicts with int keys), or
     None. body: what GET /data sends, the same data as JSON in the shape the page's own parser gives (lists where the
-    file has list-only tables). version: changes whenever that data changes, "" without data."""
+    file has list-only tables). version: changes whenever that data changes, "" without data. live: how many units
+    and facts the stream brought newer than the snapshot. snapshot: the snapshot's BagBoardDB (before the merge)."""
 
-    def __init__(self, stamp=None, db=None):
-        self.stamp, self.db = stamp, db
+    def __init__(self, stamp=None, db=None, live=0, snapshot=None):
+        self.stamp, self.db, self.live, self.snapshot = stamp, db, live, snapshot
         body = json.dumps(page_shape(db), ensure_ascii=False, sort_keys=False)
         self.version = hashlib.sha1(body.encode("utf-8")).hexdigest()[:16] if db is not None else ""
         self.body = '{"version": %s, "db": %s}' % (json.dumps(self.version), body)
@@ -850,7 +851,9 @@ def game_state():
         merged, stale = merge_state(db, latest)
         if stale and STREAM:
             STREAM.forget(stale)
-        GAME_NOW = GameState(key, merged)
+        # Every store entry of a known kind is either in use (newer than the snapshot) or stale (merge_state()).
+        live = sum(1 for entry in latest.values() if entry.get("type") in KINDS) - len(stale)
+        GAME_NOW = GameState(key, merged, live=live, snapshot=db)
         return GAME_NOW
 
 
@@ -1530,6 +1533,7 @@ STREAM_STORE = os.path.join(DATA, "bagboard-stream.json")
 STREAM_KEEP = 90 * 86400        # a session no record came from for this long is forgotten (the log is long gone)
 STREAM_EVERY = 0.5              # seconds between two looks at the log
 STREAM_PARTS = 1000             # parts of one record at most (1.6 MB)
+STREAM_GAPS = 20                # gaps kept per session, and served at most
 SESSION_START = re.compile(r"^(\d+)-")
 
 
@@ -1689,6 +1693,7 @@ KINDS = {kind.kind: kind for kind in (
     UnitKind("char", ("name", "realm", "class", "classFile", "race", "faction", "locale", "ruleset", "region", "bags",
                       "slots", "free", "equipped", "items", "questLog", "skills", "talents", "level", "money", "questie",
                       "auctionator", "addonVersion", "addonBuild", "updated")),
+    UnitKind("bank", ("bank", "bankSlots", "bankFree", "bankUpdated", "bankItems"), fallback="bankUpdated"),
     # Prices of one auction house (priceKey() in the addon): h the house, p, age and v maps of item to auction price,
     # days since Auctionator saw it and merchant price, as in BagBoardDB.prices[house]; one record names many items.
     FactKind("price", lambda d: ["prices", d["h"]] if isinstance(d.get("h"), str) and len(d["h"]) <= 100 else None,
@@ -1700,7 +1705,7 @@ def merge_state(db, latest):
     """The current state: the snapshot db (BagBoardDB as parse_saved() reads it, or None) merged with the stream's
     newest observations (Stream.latest()), unit by unit and fact by fact, the newest observation winning. Returns
     (the merged db or None, [(store key, entry)] the snapshot has caught up with). db itself is not changed."""
-    merged, stale = Merged(db), []
+    merged, stale, chars = Merged(db), [], set()
     for key, entry in sorted(latest.items()):
         kind = KINDS.get(entry.get("type"))
         if not kind:
@@ -1711,7 +1716,28 @@ def merge_state(db, latest):
             stale.append((key, entry))      # equal: the same reading; older: the snapshot has a newer one
             continue
         kind.put(merged, entry["addr"], entry["value"], stamp)
+        if isinstance(kind, UnitKind):
+            chars.add(entry["addr"][0])
+    for c in sorted(chars):
+        describe_carried(merged, c)
     return (merged.root if isinstance(db, dict) or merged.touched else None), stale
+
+
+def describe_carried(merged, c):
+    """After the stream changed a unit of character c: its items describe exactly what bags, bank and equipped hold,
+    as the addon's scan makes them. The char unit's items describe the bank as the addon last knew it; a newer bank
+    unit (a visit to the bank whose snapshot was lost) brings its own descriptions (bankItems)."""
+    char = merged.node(["chars", c])
+    items, bank_items = char.get("items"), char.get("bankItems")
+    items = items if isinstance(items, dict) else {}
+    bank_items = bank_items if isinstance(bank_items, dict) else {}
+    held = set()
+    for field in ("bags", "bank", "equipped"):
+        if isinstance(char.get(field), dict):
+            held.update(char[field])
+    described = {i: items[i] if i in items else bank_items[i] for i in held if i in items or i in bank_items}
+    if described != items:
+        char["items"] = described
 
 
 def journal_file(when):
@@ -1843,6 +1869,41 @@ class Stream:
             return None
         return {"session": session, "seq": seq, "type": kind, "char": data.get("c"), "at": data.get("at"), "data": data}
 
+    @staticmethod
+    def check_gap(session, record, now):
+        """Notes a gap in a session: the record names the seq of the record written before it in the session
+        (prev); when that is not the last one read of the session, lines were lost in between. A seq that never
+        appears is no gap by itself: every reading counts, also one replaced before it was written. Records
+        without prev (addon 0.12.0) are not checked."""
+        prev, last = record["data"].get("prev"), session.get("seq", 0)
+        if not isinstance(prev, int) or isinstance(prev, bool) or prev <= last:
+            return
+        gaps = session.setdefault("gaps", [])
+        gaps.append({"after": last, "before": record["seq"], "at": record["at"], "read": round(now, 3)})
+        del gaps[:-STREAM_GAPS]
+        print("Stream: lines lost in session %s (%s): records after %d up to %d were written but not read."
+              % (record["session"], record["char"], last, prev))
+
+    def state(self, snapshot=None):
+        """What the page shows about the stream (GET /mtime): the last record read (read: when the helper read
+        it, at: when the addon read the game, its session and character; None before any), and the gaps of the
+        sessions kept, newest last; a gap is healed once the snapshot (BagBoardDB as read) ends with a reading at or
+        after it, because the snapshot holds every unit and fact as of then."""
+        with self.state_lock:
+            sessions = json.loads(json.dumps(self.store["sessions"]))
+        last = max(sessions.items(), key=lambda kv: kv[1].get("read", 0), default=None)
+        ends = {"session": snapshot.get("session"), "seq": snapshot.get("seq")} if isinstance(snapshot, dict) else None
+        gaps = []
+        for name, session in sessions.items():
+            for gap in session.get("gaps") or []:
+                healed = bool(ends and ends["session"]) and \
+                    stamp_order(dict(ends, at=0)) >= stamp_order({"at": 0, "session": name, "seq": gap["before"]})
+                gaps.append(dict(gap, session=name, char=session.get("char"), healed=healed))
+        gaps.sort(key=lambda g: g.get("read", 0))
+        return {"read": last[1].get("read") if last else None, "at": last[1].get("at") if last else None,
+                "session": last[0] if last else None, "char": last[1].get("char") if last else None,
+                "gaps": gaps[-STREAM_GAPS:]}
+
     def poll(self):
         """Reads what is new in the log and takes it over. Returns the number of new records."""
         with self.lock:
@@ -1862,7 +1923,8 @@ class Stream:
                 if not record:
                     continue
                 session = sessions.setdefault(record["session"], {})
-                session.update(seq=record["seq"], read=now)
+                self.check_gap(session, record, now)
+                session.update(seq=record["seq"], read=now, at=record["at"])
                 if isinstance(record["char"], str):
                     session["char"] = record["char"]
                 if record["type"] == "start":
@@ -2471,7 +2533,10 @@ class Handler(BaseHTTPRequestHandler):
             name = saved_file()
             updated = update_addon()        # a newer BagBoard brings its addon along
             take_ingame_edits()             # decisions changed in game, after a /reload or logout
-            self.send(200, json.dumps({"mtime": os.path.getmtime(name) if name else 0, "version": game_state().version,
+            game = game_state()
+            stream = dict(STREAM.state(game.snapshot) if STREAM else {"read": None, "gaps": []}, live=game.live > 0)
+            self.send(200, json.dumps({"mtime": os.path.getmtime(name) if name else 0, "version": game.version,
+                                       "stream": stream,
                                        "notes": notes_mtime(),
                                        "addon": addon_state(), "addonDir": ADDON_DIR, "addonUpdated": updated,
                                        "addonBuild": addon_build(), "addonVersion": addon_version(), "twinks": TWINKS, "profOrder": prof_order(),

@@ -26,9 +26,10 @@ for the format.
   (in case the client trims its lines). The helper joins the payload texts in the order of the parts; a record is
   taken only when every part is there. Parts of a record that stays incomplete are dropped when the session's `end`
   record comes or the file starts over.
-- **Payload**: one JSON object. Every payload has `c` (the character's key, as in `BagBoardDB.chars`) and `at`
-  (`time()` when the addon read the game). Objects have sorted keys, number maps are objects, numbers are integers where
-  they are whole. Quotes, backslashes and the bytes 0 to 31 are escaped. `|` and UTF-8 are not.
+- **Payload**: one JSON object. Every payload has `c` (the character's key, as in `BagBoardDB.chars`), `at`
+  (`time()` when the addon read the game) and `prev` (the seq of the record written before it in the session, 0 for
+  the first; set by the writer, `flush()`, for every type; not in lines of addon 0.12.0). Objects have sorted keys,
+  number maps are objects, numbers are integers where they are whole. Quotes, backslashes and the bytes 0 to 31 are escaped. `|` and UTF-8 are not.
 - Only complete lines count. A line may end in `\n` or `\r\n`; which one the real client writes is not yet checked.
   Every other line in the file is ignored: the client's own lines, other addons' lines, the padding and `/bb probe`.
 
@@ -64,6 +65,25 @@ for the format.
   `["char", "Olpheer - Heathbloke"]`; `value`: the observed fields), until the snapshot has one at least as new.
 - When the notes cannot be written, nothing of that look is journaled or remembered, and the same lines are read
   again at the next look.
+
+## Gaps and the stream state
+
+- **Gaps**: seq counts every reading, also one never written (a unit replaced while it waited), so a missing seq
+  is no sign of a lost line. `prev` is: when a record's `prev` is above the highest seq read of its session, the
+  lines of the records after that one up to `prev` were written but never read (`Stream.check_gap()`). The helper
+  prints it and keeps it in the store, `sessions[session].gaps = [{"after": highest seq read before, "before": seq
+  of the record that showed it, "at", "read"}]` (20 per session at most; `sessions[session].at` is the `at` of
+  the last record read). A unit lost that way is right again with
+  its next whole reading; a gap counts as healed once the snapshot ends with a reading at or after it
+  (`BagBoardDB.session` and `seq`), because the snapshot holds everything as of then. Lines lost at the very end of
+  a session (a crash) show no gap: no later record names them. Lines without `prev` are not checked.
+- **Stream state** (`Stream.state()`, GET `/mtime` as `stream`): `{"live": whether a unit or fact the stream brought
+  is newer than the snapshot and in use, "read": when the helper read the last record (epoch seconds, null before
+  any), "at": that record's at, "session", "char", "gaps": [{session, char, after, before, at, read, healed}]}`, the
+  last 20 gaps of the sessions kept. The page shows "live, last record 5 s ago" or "snapshot" before its status, and
+  "lines lost" while a gap is not healed.
+- In game, `/bb` prints the session, the records written and how long ago the last batch was, or that the client
+  has no `C_Log`.
 
 ## Stamps and the merge
 
@@ -109,6 +129,7 @@ again); `newest` sets a field of the merged table to the newest stamp's `at`.
 | `start` | `v` addon version (`## Version`), `b` build stamp (`BagBoardBuild`) | session control | session | urgent | `PLAYER_LOGIN`, also after `/reload` | notes the session in the store |
 | `end` | `sent`: records the session wrote, this one included | session control | session | at once, in the logout handler | `PLAYER_LOGOUT` (logout, `/reload`, quitting) | notes the end in the store |
 | `char` | the character unit's fields (the addon's `UNITS.char`): `name`, `realm`, `class`, `classFile`, `race`, `faction`, `locale`, `ruleset`, `region`, `bags`, `slots`, `free`, `equipped`, `items`, `questLog`, `skills`, `talents`, `level`, `money`, `questie`, `auctionator`, `addonVersion`, `addonBuild`, `updated`, as in `BagBoardDB.chars[c]`; `at` is the end of the scan | unit | character | within 30 s, a later scan replacing a waiting one; usually in several parts | every scan (`scan()`: login, bags, money, level, quests, skills, talents, equipment) | newest wins against the snapshot's `stamps.char`, then served and used by the recommendations |
+| `bank` | the bank unit's fields (`UNITS.bank`): `bank`, `bankSlots`, `bankFree`, `bankUpdated`, `bankItems` (the bank's items as `items` describes them); `at` is the end of the scan | unit | character | within 30 s, like `char` | a scan while the bank is open (`BANKFRAME_OPENED`, bag and bank slot changes); a scan with the bank closed sends none | newest wins against the snapshot's `stamps.bank` (fallback `bankUpdated`); then the character's `items` describe exactly what `bags`, `bank` and `equipped` hold, missing ones from `bankItems` |
 | `price` | `h` the auction house (`priceKey()`: realm and faction), `p` item to auction price in copper, `age` item to days since Auctionator saw it, `v` item to merchant price in copper (may be a fraction); only items with an auction or a merchant price; `at` is the scan | keyed fact, many keys to a record | auction house, item | urgent; a full scan is about 75 records of one line (2,300 items: 172 KB of log with the padding, measured in the mock) | `scanPrices()`: 8 s after login, a second after `AUCTION_HOUSE_CLOSED`, `/bb sync` | per item into `prices[h].p`, `.age`, `.v` (a key the record lacks goes from that map), newest stamp against the snapshot's `prices[h].stamps[item]`, fallback `prices[h].at` for a table without stamps; the merged table's `at` is the newest price's |
 | `edit` | `id` item ID, `d` decision (`keep`, `forever`, `auction`, `toss`, `twink`, `craft`) or `""` for cleared; `at` is when it was changed | keyed fact | character, item | urgent | Alt+click menu, `/bb keep\|forever\|sell\|twink\|clear`, the sell guard's "Sell and unmark" | into the notes at once, through the in-game decisions guard |
 

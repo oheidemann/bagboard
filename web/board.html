@@ -53,6 +53,7 @@
   #s-skills img { width: 18px; height: 18px; border-radius: 4px; }
   #status { cursor: help; padding: 6px; }
   #status .olddata { color: var(--warn); }
+  #status .stream-live { color: var(--good); font-weight: 600; }
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
   #status .dot { margin-right: 6px; }
   .dot.live { background: var(--good); }
@@ -973,8 +974,9 @@ async function saveSettings() {
 }
 async function pollServer() {
   try {
-    const { mtime, version, notes, addon, addonDir, addonUpdated, addonBuild, addonVersion, app, twinks, profOrder, recs, market } = await (await fetch("/mtime")).json();
+    const { version, notes, addon, addonDir, addonUpdated, addonBuild, addonVersion, app, twinks, profOrder, recs, market, stream } = await (await fetch("/mtime")).json();
     adoptTwinks(twinks, profOrder);
+    state.stream = stream || null;
     state.marketState = market || null;
     const marketSeen = market ? market.house + "|" + (market.updatedAt || "") + "|" + market.count : "";
     if (marketSeen !== state.marketSeen) {      // other prices from TradeSkillMaster: fetch them
@@ -1000,8 +1002,8 @@ async function pollServer() {
     showInstall(addon, addonDir);
     if (notes !== state.notesMtime) await refreshNotes(notes);    // changed by another page, or first contact
     else if (notesFailed) sendNotes();
-    state.helper = mtime ? "ok" : "waiting";
-    if (!mtime) { showMsg(""); setStatus(); return; }
+    state.helper = version ? "ok" : "waiting";        // game data from the saved file or, before any, the stream
+    if (!version) { showMsg(""); setStatus(); return; }
     if (version !== state.dataVersion) {      // the game data changed: the helper sends it already read
       const data = await (await fetch("/data")).json();
       state.dataVersion = data.version;
@@ -2972,16 +2974,38 @@ function setStatus() {
   const old = !!(c && SERVED && state.addonBuild && state.addon === "installed" && c.addonBuild !== state.addonBuild);
   if (old) text += "\nThis character's data was written by " + (c.addonBuild ? "addon version " + (c.addonVersion || "?") + " (build " + c.addonBuild + ")" : "an addon from before version numbers") +
     ". Installed now: " + (state.addonVersion || "?") + " (build " + state.addonBuild + "). Log in with this character, /reload, then /bb sync.";
+  const feed = SERVED && state.helper === "ok" && c ? streamStatus() : null;
+  if (feed) text += "\n" + feed.text;
   const days = c && c.auctionator ? auctionAge(c) : null;
   const auction = !c || !c.auctionator ? "" : days == null ? "no auction prices" : days > 21 ? "auction over 3 weeks ago" : days < 1 ? "auction today" : "auction " + days + " d ago";
   if (auction) text += "\nAuction prices: " + (days == null ? "none yet. Scan the auction house with Auctionator, then /bb sync."
     : (days > 21 ? "last seen over three weeks ago" : days < 1 ? "seen today" : "last seen " + days + (days === 1 ? " day" : " days") + " ago") + " by Auctionator, as of the last sync.");
   if (c) text += "\nGame data: " + ago(c.updated) + ".\nBank: " + (c.bankUpdated ? "seen " + ago(c.bankUpdated) : "not scanned, open it once in game") + ".";
-  $("status").innerHTML = `<span class="dot ${dot}"></span>` + (c ? ` synced ${esc(ago(c.updated))} · ${c.bankUpdated ? "bank " + esc(ago(c.bankUpdated)) : "<b>bank not scanned</b>"}${auction ? " · " + auction : ""}${old ? " · <b class=\"olddata\">older addon data</b>" : ""}` : "");
+  $("status").innerHTML = `<span class="dot ${dot}"></span>` + (feed ? " " + feed.html + " ·" : "") + (c ? ` synced ${esc(ago(c.updated))} · ${c.bankUpdated ? "bank " + esc(ago(c.bankUpdated)) : "<b>bank not scanned</b>"}${auction ? " · " + auction : ""}${old ? " · <b class=\"olddata\">older addon data</b>" : ""}` : "");
   $("status").title = text;
   const bad = sources().filter(x => x.bad);
   $("settings-open").classList.toggle("problem", bad.length > 0);
   $("settings-open").title = bad.length ? "Needs attention: " + bad.map(x => x.label + ": " + x.text).join("; ") : "Where the game and the addon's data file are, and where the board's data comes from";
+}
+
+// Live or snapshot (GET /mtime's stream): whether data the game's log brought, newer than the saved file, is in
+// use, how old the last record is, and lines lost in the log that no snapshot has covered yet.
+function streamStatus() {
+  const st = state.stream;
+  if (!st) return null;
+  const age = st.read ? Math.max(0, Date.now() / 1000 - st.read) : null;
+  const last = age == null ? "" : age < 60 ? Math.round(age) + " s ago" : ago(st.read);
+  const lost = (st.gaps || []).filter(g => !g.healed);
+  let html = st.live ? `<b class="stream-live">live</b>, last record ${esc(last)}` : "snapshot";
+  let text = st.live ? "Live: the game's log brought data newer than the last /reload. Last record read " + last + "."
+    : "From the snapshot, the file the game writes at /reload, logout and quitting." +
+      (st.read ? " The game's log brought nothing newer; its last record was read " + last + "." : " No record from the game's log yet.");
+  if (lost.length) {
+    html += ` · <b class="olddata">lines lost</b>`;
+    text += "\n" + lost.length + (lost.length === 1 ? " gap" : " gaps") + " in the game's log (lines written but never read). " +
+      "Whatever they held is right again with the next reading of the same thing, or at the next /reload.";
+  }
+  return { html, text };
 }
 
 function loadText(text) {
