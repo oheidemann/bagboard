@@ -24,8 +24,8 @@ ADDON_SOURCE = os.path.join(ROOT, "addon", "BagBoard")
 
 def log_line(text, when):
     """One line of General.log as the client writes it: "12/20 12:56:11.704  [N][Lua] <text>", local time."""
-    return "%s.%03d  [N][Lua] %s" % (time.strftime("%m/%d %H:%M:%S", time.localtime(int(when))),
-                                    int(round(when % 1 * 1000)) % 1000, text)
+    ms = int(round(when * 1000))
+    return "%s.%03d  [N][Lua] %s" % (time.strftime("%m/%d %H:%M:%S", time.localtime(ms // 1000)), ms % 1000, text)
 
 
 # The client itself: a clock that only moves when told, timers with due times, events, chat, the log.
