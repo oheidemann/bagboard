@@ -50,7 +50,8 @@ do  -- the stream: edits go out in one batch within a second or two, each batch 
   local s1, q1, t1, p1 = rec(logged[1])
   local s2, q2, t2, p2 = rec(logged[2])
   local ok = waited == 0 and #logged == 27 and s1 == session and s2 == session and t1 == "edit" and q2 == q1 + 1
-    and p1 == '{"at":' .. at .. ',"c":"' .. key .. '","d":"keep","id":2589}' and p2:find('"d":""', 1, true)
+    and p1 == '{"at":' .. at .. ',"c":"' .. key .. '","d":"keep","id":2589,"prev":0}' and p2:find('"d":""', 1, true)
+    and p2:find('"prev":' .. q1, 1, true)
     and logged[3] == logged[27] and #logged[27] == 4000 and logged[27]:sub(1, 5) == "BBPAD"
   print("stream: two edits in one batch with one padding: " .. (ok and "ok" or "FAILED"))
   print("  " .. tostring(logged[1]))
@@ -63,6 +64,13 @@ do  -- the stream: edits go out in one batch within a second or two, each batch 
   ok = ok and #logged == 53 and q3 == q2 + 1 and t3 == "edit"
   print("stream: the next batch waits two seconds after the last padding: " .. (ok and "ok" or "FAILED"))
   if not ok then error("stream gap") end
+  advance(5)
+  SlashCmdList["BAGBOARD"]("")      -- /bb: the session, the records sent, the last write
+  local said
+  for _, line in pairs(CHAT) do if line:find("stream: session", 1, true) then said = line end end
+  ok = said and said:find(session, 1, true) and said:find("3 records sent, last write 5 s ago", 1, true)
+  print("stream: /bb reports the session, the records sent and the last write: " .. (ok and "ok" or "FAILED"))
+  if not ok then error("stream status") end
   SlashCmdList["BAGBOARD"]("forever " .. link)
   fire("PLAYER_LOGOUT")
   local _, q4, t4 = rec(logged[54])
