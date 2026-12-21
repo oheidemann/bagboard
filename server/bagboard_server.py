@@ -589,39 +589,51 @@ def take_ingame_edits(force=False):
             return 0
         INGAME_SEEN = game.version
         edits = game.db.get("edits")
-        applied, changes = ingame_applied(), []
-        newest = dict(applied)
+        found = []
         for char, bucket in (edits.items() if isinstance(edits, dict) else []):
-            if not (isinstance(char, str) and 0 < len(char) <= 100 and isinstance(bucket, dict)):
-                continue
-            for item, edit in bucket.items():
-                at, d = (edit.get("at"), edit.get("d")) if isinstance(edit, dict) else (None, None)
-                if not (isinstance(item, int) and item > 0 and isinstance(at, (int, float)) and at > applied.get(char, 0)
-                        and (d == "" or d in DECISIONS)):
-                    continue
-                change = {"char": char, "id": str(item), "d": d}
-                change["a"] = "" if d else "off"    # the player decided; cleared in game means no recommendation either
-                if d != "twink":
-                    change["t"] = ""        # the character to send it to belongs to "twink" only
-                changes.append((at, change))
-                newest[char] = max(newest.get(char, 0), int(at))
-        if not changes:
-            return 0
-        changes.sort(key=lambda pair: pair[0])
-        # The time goes to disk first: write_lua() inside merge_notes() reads it for Notes.lua.
-        os.makedirs(DATA, exist_ok=True)
+            for item, edit in (bucket.items() if isinstance(bucket, dict) else []):
+                if isinstance(edit, dict):
+                    found.append((edit.get("at"), char, item, edit.get("d")))
+        return take_edits(found) or 0
+
+
+def take_edits(edits, same_second=False):
+    """Puts decisions changed in game into the notes: edits is a list of (at, character, item id, decision or "").
+    The guard: per character only those newer than the newest one taken over before, so that none is applied twice
+    and an older one never undoes a later change on the page. same_second (the stream, whose records are each read
+    once): also those of the newest one's second. Remembers per character the newest, for Notes.lua. Call it holding
+    INGAME_LOCK. Returns the number taken over, None when the notes could not be written (to try again later)."""
+    applied, changes = ingame_applied(), []
+    newest = dict(applied)
+    for at, char, item, d in edits:
+        if not (isinstance(char, str) and 0 < len(char) <= 100 and isinstance(item, int) and item > 0
+                and isinstance(at, (int, float)) and (d == "" or d in DECISIONS)):
+            continue
+        if at < applied.get(char, 0) or (at == applied.get(char, 0) and not same_second):
+            continue
+        change = {"char": char, "id": str(item), "d": d}
+        change["a"] = "" if d else "off"    # the player decided; cleared in game means no recommendation either
+        if d != "twink":
+            change["t"] = ""        # the character to send it to belongs to "twink" only
+        changes.append((at, change))
+        newest[char] = max(newest.get(char, 0), int(at))
+    if not changes:
+        return 0
+    changes.sort(key=lambda pair: pair[0])
+    # The time goes to disk first: write_lua() inside merge_notes() reads it for Notes.lua.
+    os.makedirs(DATA, exist_ok=True)
+    with open(INGAME + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(newest, f, ensure_ascii=False, indent=1)
+    os.replace(INGAME + ".tmp", INGAME)
+    try:
+        merge_notes([change for _, change in changes])
+    except (OSError, ValueError) as error:
         with open(INGAME + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(newest, f, ensure_ascii=False, indent=1)
-        os.replace(INGAME + ".tmp", INGAME)
-        try:
-            merge_notes([change for _, change in changes])
-        except (OSError, ValueError) as error:
-            with open(INGAME + ".tmp", "w", encoding="utf-8") as f:
-                json.dump(applied, f, ensure_ascii=False, indent=1)
-            os.replace(INGAME + ".tmp", INGAME)       # not taken over after all: try again at the next change
-            print("Could not put in-game decisions into the notes: %s" % error)
-            return 0
-        return len(changes)
+            json.dump(applied, f, ensure_ascii=False, indent=1)
+        os.replace(INGAME + ".tmp", INGAME)       # not taken over after all: try again at the next change
+        print("Could not put in-game decisions into the notes: %s" % error)
+        return None
+    return len(changes)
 
 
 def empty_notes():
@@ -1490,6 +1502,152 @@ def watch_game():
             print("Could not follow the game data: %s" % error)
 
 
+# ---------- the stream ----------
+# While the game runs, the addon writes records into the client's own log, <game>/Logs/General.log (see the addon's
+# writer and docs/stream.md):  <date> <time>  [N][Lua] BagBoard/<protocol> <session> <seq> <type> <part>/<total> <JSON>
+# The reader follows the file, the journal keeps every record, the store remembers what was read.
+STREAM_PROTOCOL = 1
+STREAM_LINE = re.compile(rb"\[Lua\] BagBoard/(\d+) (.*)$")
+STREAM_RECORD = re.compile(rb"^(\d+-[0-9a-f]+) (\d+) ([a-z][a-z0-9_]*) (\d+)/(\d+) (.*)$")
+STREAM_STORE = os.path.join(DATA, "bagboard-stream.json")
+STREAM_KEEP = 90 * 86400        # a session no record came from for this long is forgotten (the log is long gone)
+STREAM_EVERY = 0.5              # seconds between two looks at the log
+
+
+def journal_file(when):
+    """The journal: one JSON line per record, a file per month of reading. Never published, never sent anywhere."""
+    return os.path.join(DATA, "bagboard-journal-%s.jsonl" % time.strftime("%Y-%m", time.localtime(when)))
+
+
+class Stream:
+    """Follows General.log and takes the addon's records over.
+
+    Reader: only complete lines (ending in "\\n" or "\\r\\n"); every line without the addon's prefix (the client's own,
+    other addons', the padding) is left alone. The file starts over at every game start: when it is shorter than
+    the place read up to, or its first line changed, it is read from the beginning. At the helper's start the whole
+    file is read; the store says which records are known already.
+    Store (bagboard-stream.json): {"version": 1, "sessions": {session: {char, seq (highest seen), read, start,
+    addon, build, end}}}; it survives restarts of the helper and of the game.
+    Journal: every record not seen before (by session and seq), with the time it was read.
+    Records: start and end (session control), edit (a decision changed in game, into the notes at once). Other
+    types are journaled and otherwise left alone; other protocol versions are skipped."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.path, self.pos, self.head = None, 0, b""
+        self.store = self.load()
+
+    @staticmethod
+    def load():
+        try:
+            with open(STREAM_STORE, "r", encoding="utf-8") as f:
+                store = json.load(f)
+            if isinstance(store, dict) and store.get("version") == 1 and isinstance(store.get("sessions"), dict):
+                return store
+        except (OSError, ValueError):
+            pass
+        return {"version": 1, "sessions": {}}
+
+    def save(self, now):
+        sessions = self.store["sessions"]
+        for key in [k for k, v in sessions.items() if now - v.get("read", 0) > STREAM_KEEP]:
+            del sessions[key]
+        os.makedirs(DATA, exist_ok=True)
+        with open(STREAM_STORE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(self.store, f, ensure_ascii=False, indent=1)
+        os.replace(STREAM_STORE + ".tmp", STREAM_STORE)
+
+    def read_lines(self):
+        """The complete lines added to the log since the last look, and the place read up to before them."""
+        path = os.path.join(GAME, "Logs", "General.log") if GAME else None
+        if path != self.path:
+            self.path, self.pos, self.head = path, 0, b""
+        before = self.pos
+        try:
+            with open(path, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                if size < self.pos or (self.head and f.read(len(self.head)) != self.head):
+                    self.pos, self.head, before = 0, b"", 0        # a new game start emptied the file
+                f.seek(self.pos)
+                data = f.read()
+        except (OSError, TypeError):
+            return [], before
+        end = data.rfind(b"\n")
+        if end < 0:
+            return [], before
+        if not self.head and self.pos == 0:
+            first = data.find(b"\n")
+            self.head = data[:min(first + 1, 256)]
+        self.pos += end + 1
+        return data[:end + 1].split(b"\n")[:-1], before
+
+    @staticmethod
+    def parse(line):
+        """A record of the addon, or None for any other line."""
+        m = STREAM_LINE.search(line.rstrip(b"\r"))
+        if not m or int(m.group(1)) != STREAM_PROTOCOL:
+            return None
+        r = STREAM_RECORD.match(m.group(2))
+        if not r or (int(r.group(4)), int(r.group(5))) != (1, 1):
+            return None         # records in several parts are not written yet
+        try:
+            data = json.loads(r.group(6).decode("utf-8"))
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        return {"session": r.group(1).decode("ascii"), "seq": int(r.group(2)), "type": r.group(3).decode("ascii"),
+                "char": data.get("c"), "at": data.get("at"), "data": data}
+
+    def poll(self):
+        """Reads what is new in the log and takes it over. Returns the number of new records."""
+        with self.lock:
+            lines, before = self.read_lines()
+            now = time.time()
+            sessions = json.loads(json.dumps(self.store["sessions"]))     # changed only once all is taken over
+            fresh = []
+            for record in filter(None, map(self.parse, lines)):
+                known = sessions.get(record["session"])
+                if known and record["seq"] <= known.get("seq", 0):
+                    continue
+                session = sessions.setdefault(record["session"], {})
+                session.update(seq=record["seq"], read=now)
+                if isinstance(record["char"], str):
+                    session["char"] = record["char"]
+                if record["type"] == "start":
+                    session.update(start=record["at"], addon=record["data"].get("v"), build=record["data"].get("b"))
+                elif record["type"] == "end":
+                    session["end"] = record["seq"]
+                fresh.append(dict(record, read=now))
+            if not fresh:
+                return 0
+            edits = [(r["at"], r["char"], r["data"].get("id"), r["data"].get("d")) for r in fresh if r["type"] == "edit"]
+            if edits:
+                with INGAME_LOCK:
+                    if take_edits(edits, same_second=True) is None:
+                        self.pos = before       # the notes could not be written: read these lines again
+                        return 0
+            os.makedirs(DATA, exist_ok=True)
+            with open(journal_file(now), "a", encoding="utf-8") as f:
+                for r in fresh:
+                    f.write(json.dumps({"read": round(r["read"], 3), "session": r["session"], "seq": r["seq"],
+                                        "type": r["type"], "char": r["char"], "at": r["at"], "data": r["data"]},
+                                       ensure_ascii=False) + "\n")
+            self.store["sessions"] = sessions
+            self.save(now)
+            return len(fresh)
+
+
+def watch_stream():
+    """Looks at the game's log twice a second."""
+    while True:
+        time.sleep(STREAM_EVERY)
+        try:
+            STREAM.poll()
+        except Exception as error:      # the thread must survive whatever a half-written file can throw
+            print("Could not follow the game's log: %s" % error)
+
+
 def wago(path):
     request = urllib.request.Request(WAGO + path, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=180) as response:
@@ -2005,6 +2163,7 @@ class Market:
 
 RECIPES = None
 MARKET = None
+STREAM = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2159,13 +2318,19 @@ def main():
         print("BagBoard is already running. Opening the page.")
         webbrowser.open(url)
         return
-    global RECIPES, MARKET
+    global RECIPES, MARKET, STREAM
     RECIPES = Recipes()
     MARKET = Market()
-    threading.Thread(target=watch_for_updates, daemon=True).start()
-    threading.Thread(target=watch_game, daemon=True).start()
+    STREAM = Stream()
     updated = update_addon()
     taken = take_ingame_edits()
+    try:
+        STREAM.poll()               # the whole log, before the first request is answered
+    except Exception as error:
+        print("Could not read the game's log: %s" % error)
+    threading.Thread(target=watch_for_updates, daemon=True).start()
+    threading.Thread(target=watch_game, daemon=True).start()
+    threading.Thread(target=watch_stream, daemon=True).start()
     installed = write_lua(load_notes())
     print("BagBoard %s is running at %s" % (app_version(), url)
           + (" (updated from %s)" % UPDATED_FROM if UPDATED_FROM else ""))

@@ -33,6 +33,48 @@ fire("BANKFRAME_CLOSED")
 fire("TRADE_SKILL_SHOW"); runTimers(3)
 fire("BAG_UPDATE_DELAYED"); runTimers(5)
 SlashCmdList["BAGBOARD"]("")
+do  -- the stream: edits go out in one batch within a second or two, each batch with one padding, at most one
+    -- padding every two seconds; at logout everything pending, the end record and the padding, in the handler
+  local logged = {}
+  C_Log = { LogMessage = function(text) logged[#logged+1] = text end }
+  local link = "|cffffffff|Hitem:2589::::|h[Leinenstoff]|h|r"
+  local function rec(line)
+    local s, q, t, p = (line or ""):match("^BagBoard/1 (%d+%-%x+) (%d+) (%a+) 1/1 (.*)$")
+    return s, tonumber(q), t, p
+  end
+  local session, key, at = BagBoardDB.session, BagBoardDB.lastChar, time()
+  SlashCmdList["BAGBOARD"]("keep " .. link)
+  SlashCmdList["BAGBOARD"]("clear " .. link)
+  local waited = #logged
+  advance(1)
+  local s1, q1, t1, p1 = rec(logged[1])
+  local s2, q2, t2, p2 = rec(logged[2])
+  local ok = waited == 0 and #logged == 27 and s1 == session and s2 == session and t1 == "edit" and q2 == q1 + 1
+    and p1 == '{"at":' .. at .. ',"c":"' .. key .. '","d":"keep","id":2589}' and p2:find('"d":""', 1, true)
+    and logged[3] == logged[27] and #logged[27] == 4000 and logged[27]:sub(1, 5) == "BBPAD"
+  print("stream: two edits in one batch with one padding: " .. (ok and "ok" or "FAILED"))
+  print("  " .. tostring(logged[1]))
+  if not ok then error("stream batch") end
+  SlashCmdList["BAGBOARD"]("toss " .. link)
+  advance(1.5)
+  ok = #logged == 27
+  advance(0.5)
+  local _, q3, t3 = rec(logged[28])
+  ok = ok and #logged == 53 and q3 == q2 + 1 and t3 == "edit"
+  print("stream: the next batch waits two seconds after the last padding: " .. (ok and "ok" or "FAILED"))
+  if not ok then error("stream gap") end
+  SlashCmdList["BAGBOARD"]("forever " .. link)
+  fire("PLAYER_LOGOUT")
+  local _, q4, t4 = rec(logged[54])
+  local _, q5, t5, p5 = rec(logged[55])
+  ok = #logged == 80 and t4 == "edit" and q4 == q3 + 1 and t5 == "end" and q5 == q4 + 1 and p5:find('"sent":5', 1, true)
+    and BagBoardDB.seq == q5 and #logged[80] == 4000
+  print("stream: logout writes the pending edit, the end record and the padding at once: " .. (ok and "ok" or "FAILED"))
+  print("  " .. tostring(logged[55]))
+  if not ok then error("stream logout") end
+  BagBoardDB.edits[key][2589] = nil
+  C_Log = nil
+end
 do  -- /bb probe: marker lines and long lines through C_Log, then padding, then a marker at logout
   local logged = {}
   C_Log = { LogMessage = function(text) logged[#logged+1] = text end }
@@ -46,7 +88,8 @@ do  -- /bb probe: marker lines and long lines through C_Log, then padding, then 
     and b800 and #b800 == 800 and b800:sub(-4) == "#END" and b800:find("Größe", 1, true) and b800:find("|cff", 1, true)
     and b2000 and #b2000 == 2000 and b2000:sub(-4) == "#END"
     and logged[4]:match("^BagBoard PROBE %d+%-%d+ padded t=%d+$") and #logged[5] == 4000 and #logged[29] == 4000
-    and #logged == 55 and logged[30]:match("^BagBoard PROBE %d+%-%d+ logout t=%d+$") and #logged[55] == 4000
+    and #logged == 56 and logged[30]:match("^BagBoard PROBE %d+%-%d+ logout t=%d+$")
+    and logged[31]:match("^BagBoard/1 %S+ %d+ end 1/1 ") and #logged[32] == 4000 and #logged[56] == 4000
   print("probe through C_Log: " .. (ok and "ok" or "FAILED"))
   if not ok then for i = 1, 4 do print(i, logged[i] and logged[i]:sub(1, 160)) end; error("probe") end
   C_Log = nil

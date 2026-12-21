@@ -24,11 +24,22 @@ class MockedClient(RigTest):
     def texts(self):
         return [LINE.match(line).group(2) for line in self.scratch.log_lines()]
 
+    def probe_texts(self):
+        """The probe's lines, without the stream's records and padding."""
+        return [text for text in self.texts() if text.startswith("BagBoard PROBE ")]
+
+    def padded_after(self, pattern):
+        """Whether the line matching pattern is followed by 25 lines of padding (the stream's records may come between)."""
+        texts = self.texts()
+        at = next(i for i, text in enumerate(texts) if re.search(pattern, text))
+        rest = [text for text in texts[at + 1:] if not text.startswith("BagBoard/")]
+        return rest[:25] == ["BBPAD" + "0" * 3995] * 25
+
     def test_log_lines_carry_the_game_clock_in_the_clients_format(self):
         self.game.start()
         self.game.advance(3.5)
         self.game.slash("probe nopad")
-        lines = self.scratch.log_lines()
+        lines = [line for line in self.scratch.log_lines() if "BagBoard PROBE" in line]
         self.assertEqual(len(lines), 3)
         self.assertEqual(LINE.match(lines[0]).group(1), stamp(self.start + 3.5))
         self.assertRegex(LINE.match(lines[0]).group(2), r"^BagBoard PROBE \d+-\d+ nopad t=1797000003$")
@@ -38,27 +49,29 @@ class MockedClient(RigTest):
         self.game.start()
         self.game.slash("probe")                          # the padded line follows after 10 seconds
         self.game.advance(9.9)
-        self.assertEqual(len(self.texts()), 3)
+        self.assertEqual(len(self.probe_texts()), 3)
         self.game.advance(0.1)
-        self.assertEqual(len(self.texts()), 3 + 1 + 25)
-        self.assertRegex(self.texts()[3], r" padded t=1797000010$")
+        self.assertEqual(len(self.probe_texts()), 4)
+        self.assertRegex(self.probe_texts()[3], r" padded t=1797000010$")
+        self.assertTrue(self.padded_after(" padded t="))
 
     def test_logout_writes_in_its_handler_and_pending_timers_never_run(self):
         self.game.start()
         self.game.slash("probe")
         self.game.logout()
-        texts = self.texts()
-        self.assertEqual(len(texts), 3 + 1 + 25)
+        texts = self.probe_texts()
+        self.assertEqual(len(texts), 3 + 1)
         self.assertRegex(texts[3], r" logout t=")
+        self.assertTrue(self.padded_after(" logout t="))
         self.game.login()
         self.game.advance(60)
-        self.assertEqual(len(self.texts()), 29)
+        self.assertEqual(self.probe_texts(), texts)        # the padded line's timer never ran
 
     def test_a_game_start_empties_the_log_a_reload_does_not(self):
         self.game.start()
         self.game.slash("probe nopad")
-        self.game.reload()                                # the probe's logout line and padding come on top
-        self.assertEqual(len(self.texts()), 3 + 1 + 25)
+        self.game.reload()                                # the probe's logout line comes on top
+        self.assertEqual(len(self.probe_texts()), 3 + 1)
         self.game.crash()
         self.game.start()
         self.assertEqual(self.texts(), [])

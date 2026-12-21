@@ -20,8 +20,9 @@ local function myNotes()
   return type(mine) == "table" and mine or nil
 end
 -- Decisions changed in game: BagBoardDB.edits[character][itemID] = { d = decision or "", at = time }. They count
--- at once in game. The helper reads them from the saved file after the next /reload or logout, puts them into
--- the notes and names the newest one it took over in Notes.lua (applied); those are dropped at the next login.
+-- at once in game. Each also goes out as an edit record of the stream (below), which the helper reads within
+-- seconds; the saved file brings them as well at the next /reload or logout. The helper puts them into the notes
+-- and names the newest one it took over in Notes.lua (applied); those are dropped at the next login.
 local function myEdits(create)
   if not (DB and charKey) then return nil end
   if type(DB.edits) ~= "table" then
@@ -69,6 +70,125 @@ local function plain(v)
   -- Midnight-style "secret" values must not be stored or compared.
   if issecretvalue and issecretvalue(v) then return nil end
   return v
+end
+
+---------------------------------------------------------------------------
+-- The stream: records written into the client's own log, <game>/Logs/General.log, through C_Log.LogMessage while
+-- the game runs. The helper reads the file as it grows, so a change reaches it within seconds instead of at the
+-- next /reload. The client writes its log only once about 100 KiB have piled up (measured Dec 2026), so every
+-- batch of records is followed by padding that pushes it out. That trick comes from Witchcraft's LogCarrier
+-- (github.com/Geraldlol/witchcraft, MIT), which ForeverLink uses as well (github.com/hubeiqiao/foreverlink, MIT).
+--
+-- A line:  BagBoard/<protocol> <session> <seq> <type> <part>/<total> <JSON payload>     (docs/stream.md)
+-- session: a new one at every login and /reload, "<start time>-<random hex>". seq: counts every reading of the
+-- session, streamed or not. Both are kept in BagBoardDB.session and BagBoardDB.seq, so that the snapshot names the
+-- reading it ends with. Every payload has c (the character) and at (when the game was read).
+-- Only the player's own characters' data goes into the stream: no chat, no other players' names.
+---------------------------------------------------------------------------
+
+local STREAM_PROTOCOL = 1
+local PAD_LINE = "BBPAD" .. string.rep("0", 3995)      -- 25 of these (100 KB) make the client write its log
+local PAD_LINES = 25
+local URGENT_WAIT = 1            -- an urgent record waits this long for others to join its batch
+local PAD_GAP = 2                -- seconds between two paddings at least
+local stream = { pending = {}, sent = 0 }   -- lines not written yet; records written; lastPad, flushAt (GetTime)
+
+local JSON_ESCAPES = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+local function jsonString(s)
+  -- Quotes, backslashes and control characters (bytes 0 to 31; not %c, which can take bytes of UTF-8 characters
+  -- such as the 0x9F of "ß" for control characters) escaped; "|" and UTF-8 arrive unchanged (measured Dec 2026).
+  return '"' .. (s:gsub('[%z\1-\31"\\]', function(c) return JSON_ESCAPES[c] or string.format("\\u%04x", c:byte()) end)) .. '"'
+end
+
+-- JSON of plain data: a table with the keys 1..n is a list, any other an object (number keys become text, sorted).
+local function toJSON(v)
+  local kind = type(v)
+  if kind == "string" then return jsonString(v) end
+  if kind == "boolean" then return tostring(v) end
+  if kind == "number" then
+    if v ~= v or v == math.huge or v == -math.huge then return "null" end
+    if v == math.floor(v) and math.abs(v) < 2 ^ 53 then return string.format("%.0f", v) end
+    return string.format("%.14g", v)
+  end
+  if kind ~= "table" then return "null" end
+  local keys, count = {}, 0
+  for k in pairs(v) do
+    count = count + 1
+    if type(k) == "string" or type(k) == "number" then keys[#keys + 1] = k end
+  end
+  local parts = {}
+  if count > 0 and count == #v then
+    for i = 1, #v do parts[i] = toJSON(v[i]) end
+    return "[" .. table.concat(parts, ",") .. "]"
+  end
+  table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+  for i, k in ipairs(keys) do parts[i] = jsonString(tostring(k)) .. ":" .. toJSON(v[k]) end
+  return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function canLog() return type(C_Log) == "table" and type(C_Log.LogMessage) == "function" end
+
+-- The next reading's number in this session.
+local function nextSeq()
+  if not DB then return nil end
+  DB.seq = (tonumber(DB.seq) or 0) + 1
+  return DB.seq
+end
+
+local schedule
+-- Writes what is pending, then the padding. Without force at most one padding every PAD_GAP seconds; force (at
+-- logout) writes at once, also with nothing pending: a timer would no longer run.
+local function flush(force)
+  stream.flushAt = nil
+  if #stream.pending == 0 and not force then return end
+  local now = GetTime()
+  if not force and stream.lastPad and now - stream.lastPad < PAD_GAP then
+    schedule(stream.lastPad + PAD_GAP - now)
+    return
+  end
+  local lines = stream.pending
+  stream.pending = {}
+  if not canLog() then return end
+  for _, line in ipairs(lines) do pcall(C_Log.LogMessage, line) end
+  for _ = 1, PAD_LINES do pcall(C_Log.LogMessage, PAD_LINE) end
+  stream.sent = stream.sent + #lines
+  stream.lastPad, stream.lastWrite = now, time()
+end
+
+-- A flush in delay seconds, unless one comes sooner anyway.
+schedule = function(delay)
+  local due = GetTime() + delay
+  if stream.flushAt and stream.flushAt <= due then return end
+  stream.flushAt = due
+  C_Timer.After(delay, function() if stream.flushAt == due then flush() end end)
+end
+
+-- Queues one record. payload: a table of plain data; c (this character) and at (now) are added unless set.
+-- Urgent: written within about two seconds. Returns its seq.
+local function emit(kind, payload, seq)
+  if not (DB and DB.session) then return nil end
+  seq = seq or nextSeq()
+  payload.c = payload.c or charKey
+  payload.at = payload.at or time()
+  stream.pending[#stream.pending + 1] = string.format("BagBoard/%d %s %d %s 1/1 %s", STREAM_PROTOCOL, DB.session,
+    seq, kind, toJSON(payload))
+  schedule(URGENT_WAIT)
+  return seq
+end
+
+-- A new session at every login and /reload; its start record names the addon.
+local function startSession(version, build)
+  DB.session = string.format("%d-%04x", time(), math.random(0, 65535))
+  DB.seq = 0
+  stream.pending, stream.sent = {}, 0
+  emit("start", { v = version, b = build })
+end
+
+-- At PLAYER_LOGOUT, in the handler itself: everything pending, the end record (sent: how many records the session
+-- wrote, this one included) and the padding.
+local function endSession()
+  if DB and DB.session then emit("end", { sent = stream.sent + #stream.pending + 1 }) end
+  flush(true)
 end
 
 ---------------------------------------------------------------------------
@@ -1172,9 +1292,12 @@ local function setDecision(itemID, link, decision)
   if not edits or type(itemID) ~= "number" then return end
   local now = noteFor(itemID)
   if (now and now.d or "") == decision then return end
-  edits[itemID] = { d = decision, at = time() }
+  local at = time()
+  edits[itemID] = { d = decision, at = at }
+  emit("edit", { id = itemID, d = decision, at = at })
+  local streamed = canLog()
   out((link or ("item " .. itemID)) .. ": " .. (decision == "" and "no decision" or DECISION[decision][1])
-    .. ". The page gets it at the next /reload or logout.")
+    .. (streamed and ". The page gets it in a few seconds." or ". The page gets it at the next /reload or logout."))
 end
 
 local function decisionMenu(itemID, link)
@@ -1490,8 +1613,7 @@ end
 --            client still write its buffer then? (Without padding it did not, measured 21 Dec 2026.)
 ---------------------------------------------------------------------------
 
-local PROBE_PAD = "BBPAD" .. string.rep("0", 3995)
-local PROBE_PADS = 25
+local PROBE_PAD, PROBE_PADS = PAD_LINE, PAD_LINES
 local probeToken = nil           -- set by /bb probe, for the marker at the next /reload or logout
 
 local function probeBody(size)
@@ -1533,14 +1655,11 @@ local function probe(noPad)
   end)
 end
 
--- The marker is followed by padding in the same handler (a timer would no longer run): does the client still
--- write its buffer while the interface shuts down? Without padding (0.10.8) it did not, until the next login or
--- quitting the game.
+-- The marker is followed by the stream's padding in the same handler (endSession(); a timer would no longer run):
+-- does the client still write its buffer while the interface shuts down? Without padding (0.10.8) it did not,
+-- until the next login or quitting the game; with it (0.10.9) it did, at once.
 local function probeAtLogout()
-  if probeToken and type(C_Log) == "table" and type(C_Log.LogMessage) == "function" then
-    pcall(C_Log.LogMessage, probeLine(probeToken, "logout"))
-    for _ = 1, PROBE_PADS do pcall(C_Log.LogMessage, PROBE_PAD) end
-  end
+  if probeToken and canLog() then pcall(C_Log.LogMessage, probeLine(probeToken, "logout")) end
 end
 
 ---------------------------------------------------------------------------
@@ -1599,7 +1718,10 @@ SlashCmdList["BAGBOARD"] = function(msg)
     out("version " .. (version or "?") .. (build and (", build " .. build) or ", no build stamp"))
     local changed = 0
     for _ in pairs(myEdits() or {}) do changed = changed + 1 end
-    if changed > 0 then out(changed .. " decisions changed in game, the page gets them at the next /reload or logout.") end
+    if changed > 0 then
+      out(changed .. " decisions changed in game, " .. (canLog() and "sent to the page through the game's log."
+        or "the page gets them at the next /reload or logout."))
+    end
     out("Alt+click an item to change its decision, or point at it and type /bb keep, forever, sell, twink or clear.")
     out("sell guard for items marked Keep, Twink or Auction: " .. (DB and DB.noSellGuard and "off" or "on") .. ". /bb guard switches it.")
     out("items marked Merchant are sold when you open a merchant: " .. (DB and DB.noAutoSell and "off" or "on") .. ". /bb autosell switches it.")
@@ -1689,6 +1811,7 @@ function handlers.PLAYER_LOGIN()
       end
     end
   end
+  startSession(addonVersion())
   if not DB.hideButton then makeButton():Show() end
   pcall(hookTooltips)
   if hooksecurefunc then pcall(hookAuctionator) end
@@ -1703,7 +1826,11 @@ end
 
 -- No scan at PLAYER_LOGOUT: the client has already dropped the character's data by then, and the scan
 -- replaced a good one with empty bags. The scans after each change keep the saved data current.
-function handlers.PLAYER_LOGOUT() probeAtLogout() end
+-- The stream's last batch, its end record and the padding are written here, in the handler: a timer would not run.
+function handlers.PLAYER_LOGOUT()
+  probeAtLogout()
+  endSession()
+end
 
 function handlers.BANKFRAME_OPENED() bankOpen = true; requestScan() end
 function handlers.BANKFRAME_CLOSED() bankOpen = false end
