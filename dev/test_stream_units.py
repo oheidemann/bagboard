@@ -130,7 +130,7 @@ class TheCharacterUnitIsLive(UnitTest):
         helper = self.start_helper()
         self.settles(helper)
         self.assertEqual(self.char(helper), {})
-        self.assertEqual([r["type"] for r in self.journal()], ["start"])
+        self.assertEqual([r["type"] for r in self.journal() if r["type"] != "price"], ["start"])   # the login's prices
         # The next whole reading brings everything.
         loot(self.game, 4338, 3, bag=1, slot=7)
         self.game.advance(31)
@@ -209,7 +209,8 @@ class CrashesAndClients(UnitTest):
         self.game.advance(3)                                # its scan, two seconds after login
         self.game.logout()
         helper.wait_for(lambda: "2592" not in self.bags(helper))
-        self.assertEqual(self.scratch.read_data("bagboard-stream.json")["latest"], {})
+        latest = self.scratch.read_data("bagboard-stream.json")["latest"]
+        self.assertEqual([k for k in latest if json.loads(k)[0] == "char"], [])   # its prices may stay newer
 
     def test_two_characters_on_two_clients_writing_at_once_stay_apart(self):
         helper = self.start_helper()

@@ -214,6 +214,48 @@ local function emit(kind, payload, seq)
   return seq
 end
 
+-- Queues keyed facts of one reading, many keys to a record: base is what every record carries (c and at are
+-- added), rows a list of { key, { field = value } }. A record's payload has base and, per field, a map of key to
+-- value, the shape of the table the facts go into. The rows are split so that every record stays one line
+-- (PART_BYTES), each record with its own seq. Returns a list of { seq, keys } for the stamps (seq also without a
+-- session, as the units' stamps).
+local function emitFacts(kind, base, rows)
+  local sent, payload, keys, size = {}, nil, nil, 0
+  base.c, base.at = base.c or charKey, base.at or time()
+  local empty = #toJSON(base)
+  local function close()
+    if not payload then return end
+    local seq = nextSeq()
+    emit(kind, payload, seq)
+    sent[#sent + 1] = { seq = seq, keys = keys }
+    payload = nil
+  end
+  for _, row in ipairs(rows) do
+    local key, values = row[1], row[2]
+    local name, cost, new = jsonString(tostring(key)), 0, 0
+    for field, value in pairs(values) do
+      cost = cost + #name + 1 + #toJSON(value) + 1
+      if not (payload and payload[field]) then new = new + #jsonString(field) + 4 end    -- ,"field":{}
+    end
+    if payload and size + cost + new > PART_BYTES then close() end
+    if not payload then
+      payload, keys, size = {}, {}, empty
+      for k, v in pairs(base) do payload[k] = v end
+    end
+    for field, value in pairs(values) do
+      if not payload[field] then
+        payload[field] = {}
+        size = size + #jsonString(field) + 4
+      end
+      payload[field][tostring(key)] = value        -- text keys: a map, never a list
+    end
+    size = size + cost
+    keys[#keys + 1] = key
+  end
+  close()
+  return sent
+end
+
 -- A reading of a unit (UNITS) of this character, at the end of reading it: stamps it in C.stamps[kind] and queues
 -- it, to be written within UNIT_WAIT seconds; a later reading replaces the one still waiting. The payload holds
 -- the fields as they are now and is turned into JSON only when written.
@@ -509,9 +551,13 @@ end
 -- Prices of everything recipes make or use, for the page's Craft view. The helper lists those items in Notes.lua
 -- (BagBoardNotes.priceIDs, from its recipe list); each is one lookup in Auctionator's own table. Auctionator keeps
 -- one price list per ruleset and faction (one auction house), so they are stored once for all characters of a
--- faction: DB.prices[priceKey()] = { at = time, n = count, p = { [itemID] = copper },
--- age = { [itemID] = days since Auctionator saw it }, v = { [itemID] = copper at a merchant } }. Auctionator learns
--- the merchant prices when a merchant window is open (items in unlimited supply only, per piece, can be a fraction).
+-- faction: DB.prices[priceKey()] = { at = time of the last scan, n = count, p = { [itemID] = copper },
+-- age = { [itemID] = days since Auctionator saw it }, v = { [itemID] = copper at a merchant },
+-- stamps = { [itemID] = { at, session, seq } } }. Auctionator learns the merchant prices when a merchant window is
+-- open (items in unlimited supply only, per piece, can be a fraction).
+-- Each price is a keyed fact (docs/stream.md): an item read now (an auction or a merchant price) gets its values and
+-- a stamp of its own and goes into the stream as a price record, many items to a record; an item with nothing read
+-- keeps what it had. A table without stamps (written by an older addon) keeps its prices, stamped with its scan time.
 local function priceKey()
   local realm = (C and C.realm) or ""
   return (realm ~= "" and (realm .. " ") or "") .. ((C and C.faction) or "")
@@ -522,19 +568,42 @@ local function scanPrices()
   local ids = type(all) == "table" and type(all.priceIDs) == "table" and all.priceIDs
   if not (ids and auctionatorAPI()) then return end
   local api = auctionatorAPI()
-  local p, age, v, n = {}, {}, {}, 0
+  local key, at = priceKey(), time()
+  DB.prices = type(DB.prices) == "table" and DB.prices or {}
+  local house = DB.prices[key]
+  if type(house) ~= "table" then house = {} end
+  for _, field in ipairs({ "p", "age", "v" }) do
+    if type(house[field]) ~= "table" then house[field] = {} end
+  end
+  if type(house.stamps) ~= "table" then
+    house.stamps = {}
+    local was = tonumber(house.at)
+    if was then
+      for _, field in ipairs({ "p", "v" }) do
+        for itemID in pairs(house[field]) do house.stamps[itemID] = { at = was, session = "", seq = 0 } end
+      end
+    end
+  end
+  local rows = {}
   for _, itemID in ipairs(ids) do
     if type(itemID) == "number" then
       local price, days = auctionPrice(itemID)
-      if price then
-        p[itemID], age[itemID], n = price, days, n + 1
-      end
       local vendor = plain(try(api.GetVendorPriceByItemID, ADDON, itemID))
-      if type(vendor) == "number" and vendor > 0 then v[itemID] = math.floor(vendor * 100 + 0.5) / 100 end
+      vendor = type(vendor) == "number" and vendor > 0 and math.floor(vendor * 100 + 0.5) / 100 or nil
+      if price or vendor then
+        house.p[itemID], house.age[itemID], house.v[itemID] = price, price and days or nil, vendor
+        rows[#rows + 1] = { itemID, { p = price, age = price and days or nil, v = vendor } }
+      end
     end
   end
-  DB.prices = type(DB.prices) == "table" and DB.prices or {}
-  DB.prices[priceKey()] = { at = time(), p = p, age = age, v = v, n = n }
+  for _, record in ipairs(emitFacts("price", { h = key, at = at }, rows)) do
+    local stamp = { at = at, session = DB.session, seq = record.seq }
+    for _, itemID in ipairs(record.keys) do house.stamps[itemID] = stamp end
+  end
+  local n = 0
+  for _ in pairs(house.p) do n = n + 1 end
+  house.at, house.n = at, n
+  DB.prices[key] = house
   C.prices = nil      -- where version 0.9.0 kept them, per character
 end
 

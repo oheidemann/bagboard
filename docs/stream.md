@@ -94,6 +94,14 @@ Adding a unit or a keyed fact changes neither reader nor merge:
   types not in `KINDS` are journaled only.
 - A row in the table below.
 
+Facts of many keys: where one reading gives many keys at once (the prices), the addon's `emitFacts(type, base,
+rows)` sends them many to a record, as maps of key to value in the shape of the table they go into, split so that every
+record stays one line (1,600 bytes of payload), each record with its own seq; it returns the seq of each record and
+its keys, for the stamps. On the helper's side such a kind is a `FactKind` with `key` `None`: a record names every key
+found in any of its maps, and each key is an observation of its own, merged and stamped on its own. A key the reading
+did not name stays as it was. `floor=False` lets a table keep keys with stamps older than its fallback (keys not read
+again); `newest` sets a field of the merged table to the newest stamp's `at`.
+
 ## Records
 
 | Type | Payload (besides `c`, `at`) | Unit or keyed fact | Key | Urgency | Trigger | What the helper does |
@@ -101,6 +109,7 @@ Adding a unit or a keyed fact changes neither reader nor merge:
 | `start` | `v` addon version (`## Version`), `b` build stamp (`BagBoardBuild`) | session control | session | urgent | `PLAYER_LOGIN`, also after `/reload` | notes the session in the store |
 | `end` | `sent`: records the session wrote, this one included | session control | session | at once, in the logout handler | `PLAYER_LOGOUT` (logout, `/reload`, quitting) | notes the end in the store |
 | `char` | the character unit's fields (the addon's `UNITS.char`): `name`, `realm`, `class`, `classFile`, `race`, `faction`, `locale`, `ruleset`, `region`, `bags`, `slots`, `free`, `equipped`, `items`, `questLog`, `skills`, `talents`, `level`, `money`, `questie`, `auctionator`, `addonVersion`, `addonBuild`, `updated`, as in `BagBoardDB.chars[c]`; `at` is the end of the scan | unit | character | within 30 s, a later scan replacing a waiting one; usually in several parts | every scan (`scan()`: login, bags, money, level, quests, skills, talents, equipment) | newest wins against the snapshot's `stamps.char`, then served and used by the recommendations |
+| `price` | `h` the auction house (`priceKey()`: realm and faction), `p` item to auction price in copper, `age` item to days since Auctionator saw it, `v` item to merchant price in copper (may be a fraction); only items with an auction or a merchant price; `at` is the scan | keyed fact, many keys to a record | auction house, item | urgent; a full scan is about 75 records of one line (2,300 items: 172 KB of log with the padding, measured in the mock) | `scanPrices()`: 8 s after login, a second after `AUCTION_HOUSE_CLOSED`, `/bb sync` | per item into `prices[h].p`, `.age`, `.v` (a key the record lacks goes from that map), newest stamp against the snapshot's `prices[h].stamps[item]`, fallback `prices[h].at` for a table without stamps; the merged table's `at` is the newest price's |
 | `edit` | `id` item ID, `d` decision (`keep`, `forever`, `auction`, `toss`, `twink`, `craft`) or `""` for cleared; `at` is when it was changed | keyed fact | character, item | urgent | Alt+click menu, `/bb keep\|forever\|sell\|twink\|clear`, the sell guard's "Sell and unmark" | into the notes at once, through the in-game decisions guard |
 
 The guard for edits (`take_edits()`): per character, an edit older than the newest one taken over is dropped. From

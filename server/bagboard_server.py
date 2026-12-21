@@ -1624,22 +1624,34 @@ class UnitKind:
 
 class FactKind:
     """A keyed fact: one key in maps of a table of BagBoardDB, for example a price, prices[house].p[item].
-    container(payload) gives the path to that table (a list of keys, None for a payload to pass over), key(payload)
-    the key; values maps payload fields to the maps of the table they go into. The newest reading replaces the key in
-    every one of those maps (where it lacks the field, the key goes from that map); other keys stay. In the snapshot
-    the stamp is table[stamps][key]; without one, or with one older than table[fallback] (when the whole table was
-    last read; an older addon keeps the stamps it does not write), the fallback, before every session of that
-    second. Not used by a record type yet: written for the price facts (docs/stream.md)."""
+    container(payload) gives the path to that table (a list of keys, None for a payload to pass over); values maps
+    payload fields to the maps of the table they go into. key(payload) gives the one key a record is about, and the
+    payload's fields are its values; with key None a record is about many keys, its fields are maps of key to value
+    (the table's own shape), and it names every key found in any of them, one observation each. The newest reading
+    replaces the key in every one of those maps (where it lacks the field, the key goes from that map); other keys
+    stay. In the snapshot the stamp is table[stamps][key]; without one the fallback table[fallback] (when the whole
+    table was last read), before every session of that second. With floor, a stamp older than the fallback counts
+    as the fallback too (an older addon that rewrites the table's values but keeps the stamps it does not write);
+    without, the table keeps keys not read again with their own older stamps. With newest, that field of the merged
+    table is set to the newest stamp's at merged into it (the page's "as of")."""
 
-    def __init__(self, kind, container, key, values, stamps="stamps", fallback="at"):
+    def __init__(self, kind, container, key, values, stamps="stamps", fallback="at", floor=True, newest=None):
         self.kind, self.container, self.key, self.values = kind, container, key, dict(values)
-        self.stamps, self.fallback = stamps, fallback
+        self.stamps, self.fallback, self.floor, self.newest = stamps, fallback, floor, newest
 
     def observations(self, data):
-        path, key = self.container(data), self.key(data)
-        if not path or not isinstance(key, (int, str)) or isinstance(key, bool):
+        path = self.container(data)
+        if not path:
             return []
-        return [(list(path) + [key], {f: data[f] for f in self.values if f in data})]
+        if self.key is not None:
+            key = self.key(data)
+            if not isinstance(key, (int, str)) or isinstance(key, bool):
+                return []
+            return [(list(path) + [key], {f: data[f] for f in self.values if f in data})]
+        maps = {f: data[f] for f in self.values if isinstance(data.get(f), dict)}
+        keys = sorted({k for m in maps.values() for k in m})
+        return [(list(path) + [int(k) if re.fullmatch(r"-?\d+", k) else k], {f: m[k] for f, m in maps.items() if k in m})
+                for k in keys]
 
     def snapshot_stamp(self, db, address):
         node = db
@@ -1651,7 +1663,7 @@ class FactKind:
         stamp = stamps.get(address[-1]) if isinstance(stamps, dict) else None
         at = node.get(self.fallback)
         at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
-        if isinstance(stamp, dict) and (at is None or stamp_order(stamp)[0] >= at):
+        if isinstance(stamp, dict) and (at is None or not self.floor or stamp_order(stamp)[0] >= at):
             return stamp
         return {"at": at, "session": "", "seq": 0} if at is not None else None
 
@@ -1664,6 +1676,11 @@ class FactKind:
             else:
                 table.pop(key, None)
         merged.node(path + [self.stamps])[key] = dict(stamp)
+        if self.newest:
+            table, at = merged.node(path), stamp.get("at")
+            have = table.get(self.newest)
+            if isinstance(at, (int, float)) and not (isinstance(have, (int, float)) and have >= at):
+                table[self.newest] = at
 
 
 # The record types that carry state, merged with the snapshot by game_state(): adding one is an entry here (and
@@ -1672,6 +1689,10 @@ KINDS = {kind.kind: kind for kind in (
     UnitKind("char", ("name", "realm", "class", "classFile", "race", "faction", "locale", "ruleset", "region", "bags",
                       "slots", "free", "equipped", "items", "questLog", "skills", "talents", "level", "money", "questie",
                       "auctionator", "addonVersion", "addonBuild", "updated")),
+    # Prices of one auction house (priceKey() in the addon): h the house, p, age and v maps of item to auction price,
+    # days since Auctionator saw it and merchant price, as in BagBoardDB.prices[house]; one record names many items.
+    FactKind("price", lambda d: ["prices", d["h"]] if isinstance(d.get("h"), str) and len(d["h"]) <= 100 else None,
+             None, {"p": "p", "age": "age", "v": "v"}, floor=False, newest="at"),
 )}
 
 
