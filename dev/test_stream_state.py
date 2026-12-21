@@ -13,6 +13,8 @@ import unittest
 from rig import RigTest
 from test_stream_units import KEY, loot, records
 
+NO_PRICES = "BagBoardNotes.priceIDs = {}"      # no price records: these tests count the start and char records
+
 
 class StreamStateTest(RigTest):
     def setUp(self):
@@ -34,6 +36,7 @@ class StreamStateTest(RigTest):
 class LostLines(StreamStateTest):
     def test_a_dropped_line_is_served_as_a_gap_and_the_next_whole_reading_puts_the_data_right(self):
         self.game.start()
+        self.game.run(NO_PRICES)
         loot(self.game, 2592, 5)
         self.game.advance(40)
         lost = self.written("char")[-1]
@@ -59,6 +62,7 @@ class LostLines(StreamStateTest):
     def test_a_reading_replaced_before_it_was_written_is_no_gap(self):
         helper = self.start_helper()
         self.game.start()
+        self.game.run(NO_PRICES)
         loot(self.game, 2592, 5)                    # replaces the login scan still waiting: its seq is never written
         self.game.advance(40)
         loot(self.game, 4338, 3, bag=1, slot=7)
@@ -73,6 +77,7 @@ class LostLines(StreamStateTest):
 class LiveOrSnapshot(StreamStateTest):
     def test_with_only_a_snapshot_the_state_says_so_and_after_a_record_it_is_live_with_the_records_time(self):
         self.game.start()
+        self.game.run(NO_PRICES)
         loot(self.game, 2592, 5)
         self.game.advance(3)                        # scanned, not streamed yet
         self.game.logout()
@@ -83,6 +88,7 @@ class LiveOrSnapshot(StreamStateTest):
         self.assertEqual((state["live"], state["read"], state["gaps"]), (False, None, []))
 
         self.game.login()
+        self.game.run(NO_PRICES)
         loot(self.game, 4338, 3, bag=1, slot=7)
         self.game.advance(35)
         sent = self.written("char")[-1]
@@ -103,6 +109,7 @@ class LiveOrSnapshot(StreamStateTest):
 class InGame(StreamStateTest):
     def test_bb_reports_the_session_the_records_sent_and_the_last_write(self):
         self.game.start()
+        self.game.run(NO_PRICES)
         self.game.advance(40)                       # the start record and the login scan are out
         session = self.written("start")[-1][0]
         self.game.slash("")
@@ -114,6 +121,7 @@ class InGame(StreamStateTest):
 
     def test_bb_says_when_the_game_has_no_log(self):
         self.game.start()
+        self.game.run(NO_PRICES)
         self.game.run("C_Log = nil")
         self.game.slash("")
         self.assertTrue(any("stream off" in l.lower() for l in self.game.chat_lines()), self.game.chat_lines())

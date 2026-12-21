@@ -229,7 +229,7 @@ end
 local function emitFacts(kind, base, rows)
   local sent, payload, keys, size = {}, nil, nil, 0
   base.c, base.at = base.c or charKey, base.at or time()
-  local empty = #toJSON(base)
+  local empty = #toJSON(base) + 24                -- and room for what flush() adds to every payload (,"prev":<seq>)
   local function close()
     if not payload then return end
     local seq = nextSeq()
