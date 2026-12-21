@@ -1672,6 +1672,7 @@ KINDS = {kind.kind: kind for kind in (
     UnitKind("char", ("name", "realm", "class", "classFile", "race", "faction", "locale", "ruleset", "region", "bags",
                       "slots", "free", "equipped", "items", "questLog", "skills", "talents", "level", "money", "questie",
                       "auctionator", "addonVersion", "addonBuild", "updated")),
+    UnitKind("bank", ("bank", "bankSlots", "bankFree", "bankUpdated", "bankItems"), fallback="bankUpdated"),
 )}
 
 
@@ -1679,7 +1680,7 @@ def merge_state(db, latest):
     """The current state: the snapshot db (BagBoardDB as parse_saved() reads it, or None) merged with the stream's
     newest observations (Stream.latest()), unit by unit and fact by fact, the newest observation winning. Returns
     (the merged db or None, [(store key, entry)] the snapshot has caught up with). db itself is not changed."""
-    merged, stale = Merged(db), []
+    merged, stale, chars = Merged(db), [], set()
     for key, entry in sorted(latest.items()):
         kind = KINDS.get(entry.get("type"))
         if not kind:
@@ -1690,7 +1691,28 @@ def merge_state(db, latest):
             stale.append((key, entry))      # equal: the same reading; older: the snapshot has a newer one
             continue
         kind.put(merged, entry["addr"], entry["value"], stamp)
+        if isinstance(kind, UnitKind):
+            chars.add(entry["addr"][0])
+    for c in sorted(chars):
+        describe_carried(merged, c)
     return (merged.root if isinstance(db, dict) or merged.touched else None), stale
+
+
+def describe_carried(merged, c):
+    """After the stream changed a unit of character c: its items describe exactly what bags, bank and equipped hold,
+    as the addon's scan makes them. The char unit's items describe the bank as the addon last knew it; a newer bank
+    unit (a visit to the bank whose snapshot was lost) brings its own descriptions (bankItems)."""
+    char = merged.node(["chars", c])
+    items, bank_items = char.get("items"), char.get("bankItems")
+    items = items if isinstance(items, dict) else {}
+    bank_items = bank_items if isinstance(bank_items, dict) else {}
+    held = set()
+    for field in ("bags", "bank", "equipped"):
+        if isinstance(char.get(field), dict):
+            held.update(char[field])
+    described = {i: items[i] if i in items else bank_items[i] for i in held if i in items or i in bank_items}
+    if described != items:
+        char["items"] = described
 
 
 def journal_file(when):
