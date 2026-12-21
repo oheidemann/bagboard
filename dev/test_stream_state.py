@@ -7,11 +7,12 @@ says the same from the addon's side.
 The tests look only at what the helper serves, at the log the mocked addon writes and at the game's chat.
 """
 import json
+import os
 import time
 import unittest
 
 from rig import RigTest
-from test_stream_units import KEY, loot, records
+from test_stream_units import KEY, loot, records, unloot
 
 NO_PRICES = "BagBoardNotes.priceIDs = {}"      # no price records: these tests count the start and char records
 
@@ -59,6 +60,27 @@ class LostLines(StreamStateTest):
         self.game.reload()
         helper.wait_for(lambda: all(g["healed"] for g in self.stream(helper)["gaps"]))
 
+    def test_a_gap_is_healed_by_the_next_whole_reading_of_the_character_without_a_snapshot(self):
+        self.game.start()
+        self.game.run(NO_PRICES)
+        self.game.advance(40)
+        loot(self.game, 2592, 5)
+        self.game.advance(31)
+        lost = self.written("char")[-1]
+        self.scratch.drop_log_lines(lambda line: line.split("[Lua] ")[-1].startswith(
+            "BagBoard/1 %s %d " % (lost[0], lost[1])))
+        loot(self.game, 4338, 3, bag=1, slot=7)             # its record shows the gap
+        self.game.advance(31)
+        helper = self.start_helper()
+        gaps = helper.wait_for(lambda: self.stream(helper).get("gaps"))
+        self.assertEqual([g["healed"] for g in gaps], [False])
+        unloot(self.game, bag=1, slot=7)                    # a later whole reading of the character
+        self.game.advance(31)
+        helper.wait_for(lambda: "4338" not in self.bags(helper))
+        self.assertEqual([g["healed"] for g in self.stream(helper)["gaps"]], [True])
+        self.assertFalse(os.path.exists(self.scratch.saved()))
+        self.assertEqual(self.bags(helper).get("2592"), 5)
+
     def test_a_reading_replaced_before_it_was_written_is_no_gap(self):
         helper = self.start_helper()
         self.game.start()
@@ -72,6 +94,65 @@ class LostLines(StreamStateTest):
         helper.wait_for(lambda: self.stream(helper).get("read") and self.written("end"))
         time.sleep(1)
         self.assertEqual(self.stream(helper).get("gaps"), [])
+
+
+class SessionEnds(StreamStateTest):
+    def journal(self):
+        return self.scratch.read_data("bagboard-journal-%s.jsonl" % time.strftime("%Y-%m")) or []
+
+    def test_the_end_record_names_the_sessions_last_seq_which_the_snapshot_ends_with(self):
+        helper = self.start_helper()
+        self.game.start()
+        self.game.run(NO_PRICES)
+        loot(self.game, 2592, 5)
+        self.game.advance(40)
+        self.game.logout()
+        end = self.written("end")[-1]
+        payload = json.loads(end[5])
+        self.assertEqual(payload["last"], end[1])
+        self.assertEqual(payload["sent"], len({r[1] for r in self.written() if r[0] == end[0]}))
+        db = helper.wait_for(lambda: helper.get("/data").get("db"))
+        self.assertEqual((db["session"], db["seq"]), (end[0], end[1]))
+        ends = helper.wait_for(lambda: [r["data"] for r in self.journal() if r["type"] == "end"])
+        self.assertEqual([e["last"] for e in ends], [end[1]])
+
+    def test_reload_writes_a_snapshot_with_the_streams_stamps_and_nothing_served_changes(self):
+        helper = self.start_helper()
+        self.game.start()
+        self.game.run(NO_PRICES)
+        loot(self.game, 2592, 5)
+        self.game.advance(40)
+        helper.wait_for(lambda: self.bags(helper).get("2592"))
+        before = helper.get("/data")["db"]["chars"][KEY]
+        notes = helper.get("/notes")
+        journaled = len(self.journal())
+        self.assertTrue(self.stream(helper)["live"])
+        self.game.reload()                          # end record, padding and snapshot at the same moment
+        helper.wait_for(lambda: not self.stream(helper)["live"])
+        self.assertEqual(helper.get("/data")["db"]["chars"][KEY], before)
+        self.assertEqual(helper.get("/notes"), notes)
+        helper.wait_for(lambda: len(self.journal()) > journaled)
+        time.sleep(1)
+        self.assertEqual([r["type"] for r in self.journal()[journaled:]], ["end"])
+        self.assertEqual(self.scratch.read_data("bagboard-stream.json")["latest"], {})
+
+    def test_a_record_left_incomplete_is_dropped_when_its_session_ends_also_if_its_part_comes_late(self):
+        self.game.start()
+        self.game.run(NO_PRICES)
+        loot(self.game, 2592, 5)                    # replaces the login scan: the only char record
+        self.game.advance(40)
+        parts = self.written("char")
+        self.assertEqual(len({p[1] for p in parts}), 1)
+        self.assertGreater(parts[-1][4], 2)
+        lost = [p for p in parts if p[3] == 2][-1][6]
+        self.scratch.drop_log_lines(lambda line: line == lost)
+        self.game.logout()
+        self.scratch.remove_saved()                 # only the log tells
+        self.scratch.append_log([lost])             # the missing part, after the session's end
+        helper = self.start_helper()
+        time.sleep(1)
+        self.assertEqual(self.bags(helper), {})
+        self.assertEqual([r["type"] for r in self.journal()], ["start", "end"])
 
 
 class LiveOrSnapshot(StreamStateTest):

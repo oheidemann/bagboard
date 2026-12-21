@@ -6,6 +6,7 @@
 What the board gets from the snapshot alone, as before the stream: with the addon of release 1.7.0, which writes
 nothing into the log, and with the addon as it is now.
 """
+import time
 import unittest
 
 from rig import RigTest, old_addon
@@ -84,6 +85,20 @@ class Snapshot(RigTest):
         helper.patch("/notes", [{"char": KEY, "id": "4306", "d": "forever"}])
         game.reload()
         self.assertEqual(game.eval("BagBoardNotes.chars[%r][4306].d" % KEY), "forever")
+
+    def test_a_decision_from_the_snapshot_is_taken_over_once_the_notes_can_be_written_again(self):
+        game = self.new_game(log_path=None)                 # no stream: only the snapshot brings the decision
+        helper = self.start_helper()
+        game.start()
+        game.advance(15)
+        self.scratch.write_data("bagboard-notes.json", "{ damaged")
+        game.slash("keep |cffffffff|Hitem:4865::::|h[Ruinierter Balg]|h|r")
+        game.reload()
+        helper.wait_for(lambda: helper.get("/data").get("db"))
+        time.sleep(2.5)                                     # the watcher looked and could not write the notes
+        self.scratch.write_data("bagboard-notes.json", '{"version": 2, "chars": {}, "legacy": {}}')
+        note = helper.wait_for(lambda: helper.get("/notes")["chars"].get(KEY, {}).get("4865"))
+        self.assertEqual(note["d"], "keep")
 
 
 if __name__ == "__main__":

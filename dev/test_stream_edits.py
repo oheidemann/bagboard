@@ -5,6 +5,7 @@
 The mocked game writes its log lines at once (the client's buffer is left out; the padding is what makes the real
 client write). The tests look only at what the helper serves and what it writes into its data folder.
 """
+import json
 import os
 import time
 import unittest
@@ -85,6 +86,48 @@ class EditsArriveWithinSeconds(StreamTest):
         self.game.advance(2)
         self.arrives(helper, "2589", "toss")
         self.assertEqual(len(self.edits_journaled()), 2)
+
+    def test_a_helper_stopped_before_it_saved_its_store_neither_applies_nor_journals_again(self):
+        helper = self.start_helper()
+        self.game.start()
+        self.game.advance(15)
+        helper.wait_for(lambda: self.journal())
+        time.sleep(1)
+        store = self.scratch.read_data("bagboard-stream.json")      # as it was before the edit was read
+        self.game.slash("keep " + BALG)
+        self.game.advance(2)
+        self.arrives(helper, "4865", "keep")
+        helper.patch("/notes", [{"char": KEY, "id": "4865", "d": "forever"}])
+        journal = self.journal()
+        helper.stop()
+        # The stop came after the notes and the journal were written, before the store was: its old copy is left.
+        self.scratch.write_data("bagboard-stream.json", json.dumps(store))
+        helper.start()
+        time.sleep(1.5)
+        self.assertEqual(self.decision(helper, "4865"), "forever")
+        self.assertEqual(self.journal(), journal)
+        self.game.slash("toss " + LEINEN)                  # and the session goes on
+        self.game.advance(2)
+        self.arrives(helper, "2589", "toss")
+        self.assertEqual(len(self.edits_journaled()), 2)
+
+    def test_records_the_journal_could_not_take_are_read_again(self):
+        helper = self.start_helper()
+        self.game.start()
+        self.game.advance(15)
+        helper.wait_for(lambda: self.journal())
+        path = self.scratch.data_path(journal_month(time.time()))
+        os.chmod(path, 0o444)                               # the journal cannot be written for a moment
+        try:
+            self.game.slash("keep " + BALG)
+            self.game.advance(2)
+            time.sleep(1.5)
+        finally:
+            os.chmod(path, 0o644)
+        self.arrives(helper, "4865", "keep")
+        helper.wait_for(lambda: self.edits_journaled())
+        self.assertEqual(len(self.edits_journaled()), 1)
+        self.assertIn("Could not write the journal", helper.log_text())
 
 
 class TheLogStartsOver(StreamTest):

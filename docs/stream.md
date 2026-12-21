@@ -30,6 +30,13 @@ for the format.
   (`time()` when the addon read the game) and `prev` (the seq of the record written before it in the session, 0 for
   the first; set by the writer, `flush()`, for every type; not in lines of addon 0.12.0). Objects have sorted keys,
   number maps are objects, numbers are integers where they are whole. Quotes, backslashes and the bytes 0 to 31 are escaped. `|` and UTF-8 are not.
+- **Payload size, a deviation from the spec** ("IDs only, short keys"): the `char` and `bank` units carry their
+  fields under the names `BagBoardDB.chars[c]` uses, and `items` / `bankItems` with the full description of every
+  item carried (name, link, type, quality, binding, prices...), as the snapshot has them. The helper cannot look
+  these up itself (the recipe list knows only recipe materials and products, and nothing about soulbound or quest
+  items), and the page shows them; with the same shape in stream and snapshot the merge needs no translation. The
+  cost is small against the padding: the mocked character's `char` unit is 5 KB, a real one with a hundred kinds of
+  items perhaps 30 KB, against 100 KB of padding per batch. Facts (`price`, `edit`) are IDs and numbers only.
 - Only complete lines count. A line may end in `\n` or `\r\n`; which one the real client writes is not yet checked.
   Every other line in the file is ignored: the client's own lines, other addons' lines, the padding and `/bb probe`.
 
@@ -39,10 +46,25 @@ for the format.
   4,000 characters (`BBPAD000…`), which make the client write its buffer.
 - An urgent record waits up to 1 second for others to join its batch. A unit waits up to 30 seconds from its reading; a
   later reading of the same unit replaces the one waiting (its seq and payload; the earlier deadline stays). A batch is
-  written in the order of seq. There is at most one padding every 2 seconds, so an
+  written in the order of seq.
+- A unit whose content equals the last one of its kind written in this session is not written (`takePending()`,
+  `unitContent()`: the payload without `at`, `prev`, `updated`, `bankUpdated` and `talents.at`); a batch left with
+  nothing gets no padding. The game fires bag, quest, money and item events all the time, mostly without any change;
+  without this every one of them cost a batch. The snapshot still stamps the unit with the newer reading
+  (`C.stamps`); the helper keeps the copy written before, which holds the same content, so the newest-observation
+  rule stays right: when the snapshot comes, its newer stamp wins with the same content. Only the times differ: the
+  served `updated` ("synced … ago" on the page) stays at the last reading that changed something until the snapshot. There is at most one padding every 2 seconds, so an
   urgent record is in the file within about 2 seconds (plus the client's half second).
 - At `PLAYER_LOGOUT` (also at `/reload`) the handler itself writes everything pending, the end record and the
-  padding. A timer would no longer run.
+  padding (`endSession()`). A timer would no longer run.
+- **Log growth**: every batch costs about 100 KB of padding, and the padding cannot shrink with the records before it
+  (the client writes its buffer when it crosses its limit and keeps what came after: the padding after the last record
+  must fill a whole buffer by itself). So the log grows by the number of batches. Measured in the mock
+  (`dev/test_stream_budget.py`, 21 Dec 2026): three hours with a loot a minute, events that change nothing every 10
+  seconds, a bank visit, a full auction scan, three edits and a `/reload`: 184 batches, 19.7 MB (6.6 MB an hour;
+  363 batches and 38.9 MB before unchanged units were left out). Each real change to the bags is a batch within
+  30 seconds; a quieter evening (a change every few minutes) stays at a few MB. Fewer megabytes for steady looting
+  would need units to wait longer than 30 seconds.
 - Without `C_Log` the records are dropped. The seq still counts.
 - Credit: the padding trick comes from Witchcraft's LogCarrier (github.com/Geraldlol/witchcraft, MIT). ForeverLink
   uses it too (github.com/hubeiqiao/foreverlink, MIT).
@@ -59,12 +81,20 @@ for the format.
   `{"read": epoch seconds, "session", "seq", "type", "char", "at", "data": the payload}`. Records of unknown types are
   journaled too. It stays in the personal data folder: never published, never sent anywhere.
 - **Store**: `data/bagboard-stream.json`: `{"version": 1, "sessions": {session: {"char", "seq": highest seen, "read":
-  last read, "start", "addon", "build", "end": seq of the end record}}, "latest": {key: {"type", "addr", "at",
-  "session", "seq", "value"}}}`. A session nothing was read from for 90 days is dropped. `latest` holds, per unit or
-  keyed fact, the newest observation the stream brought (key: the JSON of `[type] + addr`, for example
-  `["char", "Olpheer - Heathbloke"]`; `value`: the observed fields), until the snapshot has one at least as new.
-- When the notes cannot be written, nothing of that look is journaled or remembered, and the same lines are read
-  again at the next look.
+  last read, "start", "addon", "build", "end": seq of the end record, "last": the end record's `last`, "gaps"}},
+  "latest": {key: {"type", "addr", "at", "session", "seq", "value"}}, "journal": {"file", "size"}}`. A session
+  nothing was read from for 90 days is dropped. `latest` holds, per unit or keyed fact, the newest observation the
+  stream brought (key: the JSON of `[type] + addr`, for example `["char", "Olpheer - Heathbloke"]`; `value`: the
+  observed fields), until the snapshot has one at least as new. `journal` is the journal file and its length when the
+  store was saved.
+- One look takes its records over in three steps: edits into the notes, then the journal, then the store. Each
+  can be repeated without doubling anything, so a helper stopped between them reads the same lines again at its
+  start: `latest` takes an observation by its stamp; an edit record is taken once per session and seq
+  (`bagboard-ingame.json` keeps, under `"stream"`, per session the seq of the newest edit record taken over, written
+  in the same step as the notes); the journal lines written after the store's `journal` length name records that
+  are not journaled again (`Stream.journaled_since_save()`).
+- When the notes or the journal cannot be written, nothing of that look is remembered (the journal is cut back to
+  its length before), and the same lines are read again at the next look.
 
 ## Gaps and the stream state
 
@@ -72,11 +102,15 @@ for the format.
   is no sign of a lost line. `prev` is: when a record's `prev` is above the highest seq read of its session, the
   lines of the records after that one up to `prev` were written but never read (`Stream.check_gap()`). The helper
   prints it and keeps it in the store, `sessions[session].gaps = [{"after": highest seq read before, "before": seq
-  of the record that showed it, "at", "read"}]` (20 per session at most; `sessions[session].at` is the `at` of
-  the last record read). A unit lost that way is right again with
-  its next whole reading; a gap counts as healed once the snapshot ends with a reading at or after it
-  (`BagBoardDB.session` and `seq`), because the snapshot holds everything as of then. Lines lost at the very end of
-  a session (a crash) show no gap: no later record names them. Lines without `prev` are not checked.
+  of the record that showed it, "at", "read", "healed"}]` (20 per session at most; `sessions[session].at` is the
+  `at` of the last record read). A unit lost that way is right again with its next whole reading. A gap counts as
+  healed once a `char` record of the session's character with a seq after the record that showed the gap is read
+  (`Stream.heal_gaps()`, kept as `healed` in the store), or once the snapshot ends with a reading at or after it
+  (`BagBoardDB.session` and `seq`), because the snapshot holds everything as of then. A later `char` record does not
+  bring back a lost `bank` unit, `price` or `edit` record: a bank unit comes back with the next bank visit or the
+  snapshot, prices with the next price scan or the snapshot, an edit with the snapshot (it stays in
+  `BagBoardDB.edits` until the helper took it over; after a crash it is lost). Lines lost at the very end of a
+  session (a crash) show no gap: no later record names them. Lines without `prev` are not checked.
 - **Stream state** (`Stream.state()`, GET `/mtime` as `stream`): `{"live": whether a unit or fact the stream brought
   is newer than the snapshot and in use, "read": when the helper read the last record (epoch seconds, null before
   any), "at": that record's at, "session", "char", "gaps": [{session, char, after, before, at, read, healed}]}`, the
@@ -127,13 +161,15 @@ again); `newest` sets a field of the merged table to the newest stamp's `at`.
 | Type | Payload (besides `c`, `at`) | Unit or keyed fact | Key | Urgency | Trigger | What the helper does |
 |---|---|---|---|---|---|---|
 | `start` | `v` addon version (`## Version`), `b` build stamp (`BagBoardBuild`) | session control | session | urgent | `PLAYER_LOGIN`, also after `/reload` | notes the session in the store |
-| `end` | `sent`: records the session wrote, this one included | session control | session | at once, in the logout handler | `PLAYER_LOGOUT` (logout, `/reload`, quitting) | notes the end in the store |
+| `end` | `sent`: records the session wrote, this one included; `last`: the session's last seq, which is the end record's own (the snapshot written at the same moment ends with it, `BagBoardDB.seq`; not in lines of addon 0.13.0 and before) | session control | session | at once, in the logout handler | `PLAYER_LOGOUT` (logout, `/reload`, quitting) | notes the end and `last` in the store, drops parts of records of the session still incomplete |
 | `char` | the character unit's fields (the addon's `UNITS.char`): `name`, `realm`, `class`, `classFile`, `race`, `faction`, `locale`, `ruleset`, `region`, `bags`, `slots`, `free`, `equipped`, `items`, `questLog`, `skills`, `talents`, `level`, `money`, `questie`, `auctionator`, `addonVersion`, `addonBuild`, `updated`, as in `BagBoardDB.chars[c]`; `at` is the end of the scan | unit | character | within 30 s, a later scan replacing a waiting one; usually in several parts | every scan (`scan()`: login, bags, money, level, quests, skills, talents, equipment) | newest wins against the snapshot's `stamps.char`, then served and used by the recommendations |
 | `bank` | the bank unit's fields (`UNITS.bank`): `bank`, `bankSlots`, `bankFree`, `bankUpdated`, `bankItems` (the bank's items as `items` describes them); `at` is the end of the scan | unit | character | within 30 s, like `char` | a scan while the bank is open (`BANKFRAME_OPENED`, bag and bank slot changes); a scan with the bank closed sends none | newest wins against the snapshot's `stamps.bank` (fallback `bankUpdated`); then the character's `items` describe exactly what `bags`, `bank` and `equipped` hold, missing ones from `bankItems` |
 | `price` | `h` the auction house (`priceKey()`: realm and faction), `p` item to auction price in copper, `age` item to days since Auctionator saw it, `v` item to merchant price in copper (may be a fraction); only items with an auction or a merchant price; `at` is the scan | keyed fact, many keys to a record | auction house, item | urgent; a full scan is about 75 records of one line (2,300 items: 173 KB of log with the padding, measured in the mock) | `scanPrices()`: 8 s after login, a second after `AUCTION_HOUSE_CLOSED`, `/bb sync` | per item into `prices[h].p`, `.age`, `.v` (a key the record lacks goes from that map), newest stamp against the snapshot's `prices[h].stamps[item]`, fallback `prices[h].at` for a table without stamps; the merged table's `at` is the newest price's |
 | `edit` | `id` item ID, `d` decision (`keep`, `forever`, `auction`, `toss`, `twink`, `craft`) or `""` for cleared; `at` is when it was changed | keyed fact | character, item | urgent | Alt+click menu, `/bb keep\|forever\|sell\|twink\|clear`, the sell guard's "Sell and unmark" | into the notes at once, through the in-game decisions guard |
 
 The guard for edits (`take_edits()`): per character, an edit older than the newest one taken over is dropped. From
-the stream, an edit of that same second still counts, because the store already keeps each record from being applied
-twice. From the snapshot, it does not. So the snapshot never re-applies an edit that the stream brought, and never
-undoes a later change on the page.
+the stream, an edit of that same second still counts, because each edit record is taken once by its session and
+seq. From the snapshot, it does not. So the snapshot never re-applies an edit that the stream brought, and never
+undoes a later change on the page. The guard is per character, not per item (the spec keeps the guard as it was): an
+older edit of another item of the same character that arrives late (a line read after a newer edit of that
+character, or an edit from the snapshot older than one the stream brought) is dropped too.

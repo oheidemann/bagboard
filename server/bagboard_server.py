@@ -59,7 +59,9 @@ NOTE_FIELDS = ("d", "r", "t", "a", "n", "k", "s", "c", "f")  # decision, the pla
 # "a" is "auto" on a decision the page set by its rules (it may replace or remove that one again) and "off" on an
 # item whose recommendation the player cleared (no rule sets one again). Anything else was decided by the player.
 DECISIONS = ("keep", "forever", "auction", "toss", "twink", "craft")
-INGAME = os.path.join(DATA, "bagboard-ingame.json")     # per character, the time of the newest in-game decision taken over
+# Per character, the time of the newest in-game decision taken over; under "stream", per session, the seq of the newest
+# edit record taken over (ingame_state()).
+INGAME = os.path.join(DATA, "bagboard-ingame.json")
 INGAME_LOCK = threading.Lock()
 INGAME_SEEN = None                  # the version of the game data that was last looked through
 
@@ -154,6 +156,27 @@ def apply_config():
     TSM_HOUSE = config.get("tsmHouse") if config.get("tsmHouse") in TSM_HOUSES else ""
 
 
+NUMBER_KEY = re.compile(r"-?\d+")
+
+
+def number_key(key):
+    """A table key as parse_saved() gives it: text of digits (JSON's keys) as an int, any other key as it is."""
+    return int(key) if isinstance(key, str) and NUMBER_KEY.fullmatch(key) else key
+
+
+def is_number(value):
+    """A number, not a bool (which Python counts as an int)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def write_json(path, data, **options):
+    """Writes JSON next to path first and then puts it in place, so that a reader never sees half a file."""
+    temp = path + ".tmp"
+    with open(temp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, **options)
+    os.replace(temp, path)
+
+
 def settings_state():
     return {"gameDir": GAME, "gameDirFromEnv": bool(os.environ.get("BAGBOARD_WOW_DIR")), "savedFile": SAVED_FILE,
             "reading": saved_file() or "", "addonDir": ADDON_DIR, "addon": addon_state(), "twinks": TWINKS,
@@ -225,10 +248,7 @@ def save_settings(new):
             raise ValueError("Unknown auction house.")
         config["tsmHouse"] = new["tsmHouse"]
     os.makedirs(DATA, exist_ok=True)
-    temp = CONFIG + ".tmp"
-    with open(temp, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=1)
-    os.replace(temp, CONFIG)
+    write_json(CONFIG, config, indent=1)
     apply_config()
     if "tsmHouse" in new and MARKET:
         MARKET.wake.set()           # fetch the chosen house now
@@ -568,47 +588,68 @@ def parse_saved(text):
     return found
 
 
-def ingame_applied():
+def ingame_state():
+    """(per character the time of the newest decision changed in game taken over, per session of the stream the seq
+    of the newest edit record taken over), from bagboard-ingame.json: {character: time, "stream": {session: seq}}."""
     try:
         with open(INGAME, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return {k: int(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, (int, float))}
+        stream = data.get("stream") if isinstance(data.get("stream"), dict) else {}
+        return ({k: int(v) for k, v in data.items() if isinstance(k, str) and is_number(v)},
+                {k: v for k, v in stream.items() if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)})
     except (OSError, ValueError, AttributeError):
-        return {}
+        return {}, {}
+
+
+def ingame_applied():
+    return ingame_state()[0]
 
 
 def take_ingame_edits(force=False):
     """Decisions changed in game arrive in the addon's saved file (BagBoardDB.edits[character][item id] =
     {d, at}). This puts the ones not seen before into the notes, once per change of the game data, and remembers
-    per character the newest one, which Notes.lua passes on so that the addon can drop them.
+    per character the newest one, which Notes.lua passes on so that the addon can drop them. When the notes cannot
+    be written, the same game data is looked through again at the next call.
     Returns the number of decisions taken over."""
     global INGAME_SEEN
     with INGAME_LOCK:
         game = game_state()
         if not game.db or (game.version == INGAME_SEEN and not force):
             return 0
-        INGAME_SEEN = game.version
         edits = game.db.get("edits")
         found = []
         for char, bucket in (edits.items() if isinstance(edits, dict) else []):
             for item, edit in (bucket.items() if isinstance(bucket, dict) else []):
                 if isinstance(edit, dict):
                     found.append((edit.get("at"), char, item, edit.get("d")))
-        return take_edits(found) or 0
+        taken = take_edits(found)
+        if taken is None:
+            return 0
+        INGAME_SEEN = game.version
+        return taken
 
 
 def take_edits(edits, same_second=False):
-    """Puts decisions changed in game into the notes: edits is a list of (at, character, item id, decision or "").
+    """Puts decisions changed in game into the notes: edits is a list of (at, character, item id, decision or ""),
+    from the stream (at, character, item id, decision, session, seq).
     The guard: per character only those newer than the newest one taken over before, so that none is applied twice
     and an older one never undoes a later change on the page. same_second (the stream, whose records are each read
-    once): also those of the newest one's second. Remembers per character the newest, for Notes.lua. Call it holding
-    INGAME_LOCK. Returns the number taken over, None when the notes could not be written (to try again later)."""
-    applied, changes = ingame_applied(), []
-    newest = dict(applied)
-    for at, char, item, d in edits:
+    once): also those of the newest one's second. An edit record of the stream is taken once: per session the seq of
+    the newest one taken over is kept with the times, so that a helper stopped before its stream store was saved does
+    not apply it again. Remembers per character the newest, for Notes.lua. Call it holding INGAME_LOCK. Returns the
+    number taken over, None when the notes could not be written (to try again later)."""
+    applied, streamed = ingame_state()
+    newest, records, changes = dict(applied), dict(streamed), []
+    for edit in edits:
+        at, char, item, d = edit[:4]
+        session, seq = edit[4:6] if len(edit) >= 6 else (None, None)
         if not (isinstance(char, str) and 0 < len(char) <= 100 and isinstance(item, int) and item > 0
-                and isinstance(at, (int, float)) and (d == "" or d in DECISIONS)):
+                and is_number(at) and (d == "" or d in DECISIONS)):
             continue
+        if session is not None:
+            if seq <= streamed.get(session, 0):
+                continue                    # taken over before
+            records[session] = max(records.get(session, 0), seq)
         if at < applied.get(char, 0) or (at == applied.get(char, 0) and not same_second):
             continue
         change = {"char": char, "id": str(item), "d": d}
@@ -620,17 +661,16 @@ def take_edits(edits, same_second=False):
     if not changes:
         return 0
     changes.sort(key=lambda pair: pair[0])
+    now = time.time()
+    records = {k: v for k, v in records.items()
+               if not (SESSION_START.match(k) and now - int(SESSION_START.match(k).group(1)) > STREAM_KEEP)}
     # The time goes to disk first: write_lua() inside merge_notes() reads it for Notes.lua.
     os.makedirs(DATA, exist_ok=True)
-    with open(INGAME + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(newest, f, ensure_ascii=False, indent=1)
-    os.replace(INGAME + ".tmp", INGAME)
+    write_json(INGAME, dict(newest, stream=records), indent=1)
     try:
         merge_notes([change for _, change in changes])
     except (OSError, ValueError) as error:
-        with open(INGAME + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(applied, f, ensure_ascii=False, indent=1)
-        os.replace(INGAME + ".tmp", INGAME)       # not taken over after all: try again at the next change
+        write_json(INGAME, dict(applied, stream=streamed), indent=1)   # not taken over after all: try again later
         print("Could not put in-game decisions into the notes: %s" % error)
         return None
     return len(changes)
@@ -730,10 +770,7 @@ def merge_notes(changes):
             if char is not None and not bucket:
                 del notes["chars"][char]
         os.makedirs(DATA, exist_ok=True)
-        temp = NOTES + ".tmp"
-        with open(temp, "w", encoding="utf-8") as f:
-            json.dump(notes, f, ensure_ascii=False, indent=1)
-        os.replace(temp, NOTES)
+        write_json(NOTES, notes, indent=1)
         mtime = os.path.getmtime(NOTES)
         write_lua(notes)
     return notes, mtime
@@ -1546,8 +1583,19 @@ def stamp_order(stamp):
     at, session, seq = stamp.get("at"), stamp.get("session"), stamp.get("seq")
     session = session if isinstance(session, str) else ""
     start = SESSION_START.match(session)
-    return (at if isinstance(at, (int, float)) else 0, int(start.group(1)) if start else 0, session,
-            seq if isinstance(seq, int) else 0)
+    return (at if is_number(at) else 0, int(start.group(1)) if start else 0, session,
+            seq if isinstance(seq, int) and not isinstance(seq, bool) else 0)
+
+
+def stamp_or_fallback(stamp, at, floor=True):
+    """The stamp of a unit or fact in the snapshot: its own stamp, or the time its table was last read (at, the
+    fallback field) for one without (an addon from before the stamps), before every session of that second; with
+    floor also for a stamp older than at (an older addon rewrote the values but kept the stamp it does not write).
+    None without either."""
+    at = at if is_number(at) else None
+    if isinstance(stamp, dict) and (at is None or not floor or stamp_order(stamp)[0] >= at):
+        return stamp
+    return {"at": at, "session": "", "seq": 0} if at is not None else None
 
 
 def from_stream(value):
@@ -1558,7 +1606,7 @@ def from_stream(value):
     if isinstance(value, dict):
         if not value:
             return ListTable()
-        return {(int(k) if re.fullmatch(r"-?\d+", k) else k): from_stream(v) for k, v in value.items()}
+        return {number_key(k): from_stream(v) for k, v in value.items()}
     return value
 
 
@@ -1607,14 +1655,9 @@ class UnitKind:
         if not isinstance(char, dict):
             return None
         stamps = char.get("stamps")
-        stamp = stamps.get(self.kind) if isinstance(stamps, dict) else None
-        at = char.get(self.fallback)
-        at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
         # The addon sets the fallback field and the stamp in the same reading. A fallback newer than the stamp was
         # set by an older addon, which kept the stamp of an earlier one from the saved file.
-        if isinstance(stamp, dict) and (at is None or stamp_order(stamp)[0] >= at):
-            return stamp
-        return {"at": at, "session": "", "seq": 0} if at is not None else None
+        return stamp_or_fallback(stamps.get(self.kind) if isinstance(stamps, dict) else None, char.get(self.fallback))
 
     def put(self, merged, address, value, stamp):
         char = merged.node(["chars", address[0]])
@@ -1654,8 +1697,7 @@ class FactKind:
             return [(list(path) + [key], {f: data[f] for f in self.values if f in data})]
         maps = {f: data[f] for f in self.values if isinstance(data.get(f), dict)}
         keys = sorted({k for m in maps.values() for k in m})
-        return [(list(path) + [int(k) if re.fullmatch(r"-?\d+", k) else k], {f: m[k] for f, m in maps.items() if k in m})
-                for k in keys]
+        return [(list(path) + [number_key(k)], {f: m[k] for f, m in maps.items() if k in m}) for k in keys]
 
     def snapshot_stamp(self, db, address):
         node = db
@@ -1664,12 +1706,8 @@ class FactKind:
         if not isinstance(node, dict):
             return None
         stamps = node.get(self.stamps)
-        stamp = stamps.get(address[-1]) if isinstance(stamps, dict) else None
-        at = node.get(self.fallback)
-        at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
-        if isinstance(stamp, dict) and (at is None or not self.floor or stamp_order(stamp)[0] >= at):
-            return stamp
-        return {"at": at, "session": "", "seq": 0} if at is not None else None
+        return stamp_or_fallback(stamps.get(address[-1]) if isinstance(stamps, dict) else None, node.get(self.fallback),
+                              self.floor)
 
     def put(self, merged, address, value, stamp):
         path, key = address[:-1], address[-1]
@@ -1683,7 +1721,7 @@ class FactKind:
         if self.newest:
             table, at = merged.node(path), stamp.get("at")
             have = table.get(self.newest)
-            if isinstance(at, (int, float)) and not (isinstance(have, (int, float)) and have >= at):
+            if is_number(at) and not (is_number(have) and have >= at):
                 table[self.newest] = at
 
 
@@ -1754,10 +1792,13 @@ class Stream:
     file is read; the store says which records are known already. A record in several parts is put together by
     session and seq; parts of one that stays incomplete are dropped when its session ends or the file starts over.
     Store (bagboard-stream.json): {"version": 1, "sessions": {session: {char, seq (highest seen), read, start,
-    addon, build, end}}, "latest": {key: {type, addr, at, session, seq, value}}}: per unit or fact (KINDS; key is
-    the JSON of [type] + addr) the newest observation the stream brought, until the snapshot has one as new
-    (forget()). It survives restarts of the helper and of the game.
-    Journal: every record not seen before (by session and seq), with the time it was read.
+    addon, build, end, last, gaps}}, "latest": {key: {type, addr, at, session, seq, value}}, "journal": {file,
+    size}}: per unit or fact (KINDS; key is the JSON of [type] + addr) the newest observation the stream brought,
+    until the snapshot has one as new (forget()); journal: how long the journal was when the store was saved. It
+    survives restarts of the helper and of the game.
+    Journal: every record not seen before (by session and seq), with the time it was read. Lines the journal got
+    after the store was last saved (a helper stopped in between) name records that are read again from the log but
+    not journaled again (self.journaled).
     Records: start and end (session control), edit (a decision changed in game, into the notes at once), the KINDS
     (into the store). Other types are journaled and otherwise left alone; other protocol versions are skipped."""
 
@@ -1768,6 +1809,7 @@ class Stream:
         self.parts = {}                         # (session, seq) -> {type, total, pieces: {part: bytes}}
         self.generation = 0                     # goes up whenever latest changes
         self.store = self.load()
+        self.journaled = self.journaled_since_save()    # (session, seq) in the journal but not in the store
 
     @staticmethod
     def load():
@@ -1782,15 +1824,56 @@ class Stream:
             pass
         return {"version": 1, "sessions": {}, "latest": {}}
 
+    def journaled_since_save(self):
+        """The records (session, seq) of the journal lines written after the store was last saved."""
+        mark = self.store.get("journal")
+        found = set()
+        if not (isinstance(mark, dict) and isinstance(mark.get("file"), str) and isinstance(mark.get("size"), int)):
+            return found
+        try:
+            with open(os.path.join(DATA, os.path.basename(mark["file"])), "rb") as f:
+                f.seek(mark["size"])
+                tail = f.read()
+        except OSError:
+            return found
+        for line in tail.split(b"\n"):
+            try:
+                record = json.loads(line.decode("utf-8"))
+                found.add((record["session"], record["seq"]))
+            except (ValueError, TypeError, KeyError):
+                pass                # an unfinished line
+        return found
+
     def save(self, now):
         """Writes the store; call it holding state_lock."""
         sessions = self.store["sessions"]
         for key in [k for k, v in sessions.items() if now - v.get("read", 0) > STREAM_KEEP]:
             del sessions[key]
         os.makedirs(DATA, exist_ok=True)
-        with open(STREAM_STORE + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(self.store, f, ensure_ascii=False, indent=1)
-        os.replace(STREAM_STORE + ".tmp", STREAM_STORE)
+        write_json(STREAM_STORE, self.store, indent=1)
+
+    def journal(self, records, now):
+        """Appends the records not journaled yet to the journal; returns (file name, its size after), or raises
+        OSError with the journal as it was before."""
+        path = journal_file(now)
+        os.makedirs(DATA, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            start = f.tell()
+            try:
+                for r in records:
+                    if (r["session"], r["seq"]) in self.journaled:
+                        continue
+                    f.write(json.dumps({"read": round(r["read"], 3), "session": r["session"], "seq": r["seq"],
+                                        "type": r["type"], "char": r["char"], "at": r["at"], "data": r["data"]},
+                                       ensure_ascii=False) + "\n")
+                f.flush()
+                return os.path.basename(path), f.tell()
+            except OSError:
+                try:
+                    f.truncate(start)
+                except OSError:
+                    pass
+                raise
 
     def latest(self):
         """(generation, {key: entry}): the newest observation per unit and fact; entries are never changed in place."""
@@ -1816,6 +1899,8 @@ class Stream:
         if path != self.path:
             self.path, self.pos, self.head, restarted = path, 0, b"", True
         before = self.pos
+        if not path:
+            return [], before, restarted
         try:
             with open(path, "rb") as f:
                 size = os.fstat(f.fileno()).st_size
@@ -1824,7 +1909,7 @@ class Stream:
                     restarted = True
                 f.seek(self.pos)
                 data = f.read()
-        except (OSError, TypeError):
+        except OSError:
             return [], before, restarted
         end = data.rfind(b"\n")
         if end < 0:
@@ -1887,7 +1972,8 @@ class Stream:
     def state(self, snapshot=None):
         """What the page shows about the stream (GET /mtime): the last record read (read: when the helper read
         it, at: when the addon read the game, its session and character; None before any), and the gaps of the
-        sessions kept, newest last; a gap is healed once the snapshot (BagBoardDB as read) ends with a reading at or
+        sessions kept, newest last; a gap is healed once a later whole reading of the session's character came
+        (healed in the store, set by poll()), or once the snapshot (BagBoardDB as read) ends with a reading at or
         after it, because the snapshot holds every unit and fact as of then."""
         with self.state_lock:
             sessions = json.loads(json.dumps(self.store["sessions"]))
@@ -1896,7 +1982,7 @@ class Stream:
         gaps = []
         for name, session in sessions.items():
             for gap in session.get("gaps") or []:
-                healed = bool(ends and ends["session"]) and \
+                healed = bool(gap.get("healed")) or bool(ends and ends["session"]) and \
                     stamp_order(dict(ends, at=0)) >= stamp_order({"at": 0, "session": name, "seq": gap["before"]})
                 gaps.append(dict(gap, session=name, char=session.get("char"), healed=healed))
         gaps.sort(key=lambda g: g.get("read", 0))
@@ -1904,8 +1990,23 @@ class Stream:
                 "session": last[0] if last else None, "char": last[1].get("char") if last else None,
                 "gaps": gaps[-STREAM_GAPS:]}
 
+    @staticmethod
+    def heal_gaps(session, record):
+        """A whole reading of the session's character (a char unit) after a gap puts right whatever of it the lost
+        lines held. Lost bank units, prices and edits are not put right by it: those come with their next reading or
+        the snapshot (BagBoardDB.edits holds the edits until the helper took them over)."""
+        if record["type"] != "char" or record["char"] != session.get("char"):
+            return
+        for gap in session.get("gaps") or []:
+            if record["seq"] > gap["before"]:
+                gap["healed"] = True
+
     def poll(self):
-        """Reads what is new in the log and takes it over. Returns the number of new records."""
+        """Reads what is new in the log and takes it over. Returns the number of new records.
+        Every step can be repeated: a record is applied to latest by its stamp, an edit is taken once per (session,
+        seq) (take_edits()), a journal line once (self.journaled), so a helper stopped between the steps reads the
+        same lines again at its start without doubling anything. When a step fails, the lines are read again at the
+        next look."""
         with self.lock:
             lines, before, restarted = self.read_lines()
             if restarted:
@@ -1927,14 +2028,15 @@ class Stream:
                 session.update(seq=record["seq"], read=now, at=record["at"])
                 if isinstance(record["char"], str):
                     session["char"] = record["char"]
+                self.heal_gaps(session, record)
                 if record["type"] == "start":
                     session.update(start=record["at"], addon=record["data"].get("v"), build=record["data"].get("b"))
                 elif record["type"] == "end":
-                    session["end"] = record["seq"]
+                    session.update(end=record["seq"], last=record["data"].get("last"))
                     for held in [k for k in self.parts if k[0] == record["session"]]:
                         del self.parts[held]        # parts of a record that stayed incomplete
                 kind = KINDS.get(record["type"])
-                if kind and isinstance(record["at"], (int, float)) and not isinstance(record["at"], bool):
+                if kind and is_number(record["at"]):
                     for address, value in kind.observations(record["data"]):
                         key = json.dumps([record["type"]] + address, ensure_ascii=False)
                         entry = {"type": record["type"], "addr": address, "at": record["at"],
@@ -1945,20 +2047,22 @@ class Stream:
                 fresh.append(dict(record, read=now))
             if not fresh:
                 return 0
-            edits = [(r["at"], r["char"], r["data"].get("id"), r["data"].get("d")) for r in fresh if r["type"] == "edit"]
+            edits = [(r["at"], r["char"], r["data"].get("id"), r["data"].get("d"), r["session"], r["seq"])
+                     for r in fresh if r["type"] == "edit"]
             if edits:
                 with INGAME_LOCK:
                     if take_edits(edits, same_second=True) is None:
                         self.pos = before       # the notes could not be written: read these lines again
                         return 0
-            os.makedirs(DATA, exist_ok=True)
-            with open(journal_file(now), "a", encoding="utf-8") as f:
-                for r in fresh:
-                    f.write(json.dumps({"read": round(r["read"], 3), "session": r["session"], "seq": r["seq"],
-                                        "type": r["type"], "char": r["char"], "at": r["at"], "data": r["data"]},
-                                       ensure_ascii=False) + "\n")
+            try:
+                journal = self.journal(fresh, now)
+            except OSError as error:
+                print("Could not write the journal: %s" % error)
+                self.pos = before               # read these lines again at the next look
+                return 0
             with self.state_lock:
                 self.store["sessions"] = sessions
+                self.store["journal"] = {"file": journal[0], "size": journal[1]}
                 current = self.store["latest"]
                 for key, entry in newer.items():
                     if key not in current or stamp_order(entry) > stamp_order(current[key]):
@@ -1966,6 +2070,7 @@ class Stream:
                 if newer:
                     self.generation += 1
                 self.save(now)
+                self.journaled = set()          # the store knows them all now
             return len(fresh)
 
 
@@ -2368,10 +2473,7 @@ class Recipes:
 
     def save(self):
         os.makedirs(DATA, exist_ok=True)
-        temp = RECIPE_CACHE + ".tmp"
-        with open(temp, "w", encoding="utf-8") as f:
-            json.dump(self.cache, f, ensure_ascii=False)
-        os.replace(temp, RECIPE_CACHE)
+        write_json(RECIPE_CACHE, self.cache)
 
     def update(self):
         """One short question for the newest build; the tables are only downloaded when it is a new one."""
@@ -2469,10 +2571,7 @@ class Market:
         data = {"house": house, "etag": etag, "fetched": int(time.time()), "checked": int(time.time()),
                 "updatedAt": updated, "items": items}
         os.makedirs(DATA, exist_ok=True)
-        temp = TSM_FILE + ".tmp"
-        with open(temp, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-        os.replace(temp, TSM_FILE)
+        write_json(TSM_FILE, data)
         with self.lock:
             self.data = data
 

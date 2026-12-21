@@ -165,6 +165,11 @@ class Scratch:
     def data_path(self, name):
         return os.path.join(self.data, name)
 
+    def write_data(self, name, text):
+        """Writes a file of the data folder by hand (a damaged or an earlier copy)."""
+        with open(self.data_path(name), "w", encoding="utf-8") as f:
+            f.write(text)
+
     def read_data(self, name):
         """A file of the data folder: JSON parsed, JSON lines as a list, anything else as text; None when missing."""
         try:
@@ -301,9 +306,11 @@ class RigTest(unittest.TestCase):
 
     def new_game(self, account="TEST", **options):
         """A client on the scratch game folder; by default it loads the installed addon (with the helper's
-        Notes.lua and Build.lua). Options as for Game (addon_dir, name, realm, now, echo...)."""
+        Notes.lua and Build.lua). Options as for Game (addon_dir, name, realm, now, echo, log_path None for a client
+        without C_Log...)."""
         options.setdefault("addon_dir", self.scratch.addon_dir)
-        return Game(saved_path=self.scratch.saved(account), log_path=self.scratch.log, **options)
+        options.setdefault("log_path", self.scratch.log)
+        return Game(saved_path=self.scratch.saved(account), **options)
 
     def start_helper(self, port=None):
         helper = Helper(self.scratch, port)
