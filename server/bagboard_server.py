@@ -791,7 +791,8 @@ RECS_SEEN = None        # what the recommendations were last worked out from
 RECS_COUNT = 0          # goes up whenever REASONS may have changed; the page asks for them again
 REASONS = {}            # {character: {item id: why its decision is recommended}}, for the page's tooltips
 GAME_LOCK = threading.Lock()
-GAME_NOW = None         # the game data as last read, a GameState; None before the first look
+GAME_NOW = None         # the game data as last merged, a GameState; None before the first look
+SNAPSHOT = (None, None) # the saved file as last read: ((path, mtime), BagBoardDB)
 
 
 class GameState:
@@ -814,27 +815,42 @@ def page_shape(value):
     return value
 
 
+def read_snapshot():
+    """(stamp, db): BagBoardDB from the saved file (the snapshot) as parse_saved() reads it, read again only when the
+    file changed; stamp is (path, mtime). While the file cannot be read (the game is writing it), the last one read
+    from it stays. (None, None) without a saved file."""
+    global SNAPSHOT
+    name = saved_file()
+    if not name:
+        SNAPSHOT = (None, None)
+        return SNAPSHOT
+    try:
+        stamp = (name, os.path.getmtime(name))
+        if SNAPSHOT[0] != stamp:
+            with open(name, "r", encoding="utf-8", errors="replace") as f:
+                db = parse_saved(f.read()).get("BagBoardDB")
+            SNAPSHOT = (stamp, db if isinstance(db, dict) else None)
+    except (OSError, ValueError, AttributeError, RecursionError):
+        if not SNAPSHOT[0] or SNAPSHOT[0][0] != name:
+            SNAPSHOT = (None, None)
+    return SNAPSHOT
+
+
 def game_state():
     """The one place the game data comes from, for the page (GET /data), the recommendations and the decisions changed
-    in game. Read again only when the saved file changed. While the file cannot be read (the game is writing it),
-    the last data read from it stays."""
+    in game: the snapshot merged with what the stream brought since (merge_state()). Merged again whenever the saved
+    file changed or the stream brought a newer observation; the version changes with the merged data."""
     global GAME_NOW
     with GAME_LOCK:
-        name = saved_file()
-        if not name:
-            GAME_NOW = GameState()
+        stamp, db = read_snapshot()
+        generation, latest = STREAM.latest() if STREAM else (0, {})
+        key = (stamp, generation)
+        if GAME_NOW is not None and GAME_NOW.stamp == key:
             return GAME_NOW
-        try:
-            stamp = (name, os.path.getmtime(name))
-            if GAME_NOW is None or stamp != GAME_NOW.stamp:
-                with open(name, "r", encoding="utf-8", errors="replace") as f:
-                    db = parse_saved(f.read()).get("BagBoardDB")
-                db = db if isinstance(db, dict) else None
-                GAME_NOW = GameState(stamp, db) if GAME_NOW is None or db != GAME_NOW.db else GAME_NOW
-                GAME_NOW.stamp = stamp
-        except (OSError, ValueError, AttributeError, RecursionError):
-            if GAME_NOW is None or not GAME_NOW.stamp or GAME_NOW.stamp[0] != name:
-                GAME_NOW = GameState()
+        merged, stale = merge_state(db, latest)
+        if stale and STREAM:
+            STREAM.forget(stale)
+        GAME_NOW = GameState(key, merged)
         return GAME_NOW
 
 
@@ -1505,13 +1521,176 @@ def watch_game():
 # ---------- the stream ----------
 # While the game runs, the addon writes records into the client's own log, <game>/Logs/General.log (see the addon's
 # writer and docs/stream.md):  <date> <time>  [N][Lua] BagBoard/<protocol> <session> <seq> <type> <part>/<total> <JSON>
-# The reader follows the file, the journal keeps every record, the store remembers what was read.
+# The reader follows the file, the journal keeps every record, the store remembers what was read and keeps the
+# newest observation of every unit and keyed fact, which game_state() merges with the snapshot.
 STREAM_PROTOCOL = 1
 STREAM_LINE = re.compile(rb"\[Lua\] BagBoard/(\d+) (.*)$")
 STREAM_RECORD = re.compile(rb"^(\d+-[0-9a-f]+) (\d+) ([a-z][a-z0-9_]*) (\d+)/(\d+) (.*)$")
 STREAM_STORE = os.path.join(DATA, "bagboard-stream.json")
 STREAM_KEEP = 90 * 86400        # a session no record came from for this long is forgotten (the log is long gone)
 STREAM_EVERY = 0.5              # seconds between two looks at the log
+STREAM_PARTS = 1000             # parts of one record at most (1.6 MB)
+SESSION_START = re.compile(r"^(\d+)-")
+
+
+def stamp_order(stamp):
+    """Where an observation stamp {at, session, seq} stands: newest observation wins, by at (time() when the addon
+    read the game), then the session by its start time, then seq. A session's ID begins with its start time, so its
+    order is known also when its start record was never read; two sessions of the same second go by their IDs.
+    A stamp without a session (a snapshot of an addon without stamps) comes before every session of its second."""
+    stamp = stamp if isinstance(stamp, dict) else {}
+    at, session, seq = stamp.get("at"), stamp.get("session"), stamp.get("seq")
+    session = session if isinstance(session, str) else ""
+    start = SESSION_START.match(session)
+    return (at if isinstance(at, (int, float)) else 0, int(start.group(1)) if start else 0, session,
+            seq if isinstance(seq, int) else 0)
+
+
+def from_stream(value):
+    """A payload value in the shape parse_saved() gives the same data from the snapshot: number keys are ints, a list
+    or an empty object (the addon's JSON of an empty table) a ListTable."""
+    if isinstance(value, list):
+        return ListTable((i, from_stream(v)) for i, v in enumerate(value, 1))
+    if isinstance(value, dict):
+        if not value:
+            return ListTable()
+        return {(int(k) if re.fullmatch(r"-?\d+", k) else k): from_stream(v) for k, v in value.items()}
+    return value
+
+
+class Merged:
+    """BagBoardDB being merged: the snapshot, copied only along the paths written to."""
+
+    def __init__(self, db):
+        self.root = dict(db) if isinstance(db, dict) else {}
+        self.copied = {id(self.root)}
+        self.touched = False
+
+    def node(self, path):
+        """The table at path (keys from BagBoardDB down), copied before it is written to; made where missing."""
+        node = self.root
+        for key in path:
+            child = node.get(key)
+            if id(child) not in self.copied:
+                child = dict(child) if isinstance(child, dict) else {}      # a ListTable written into by key: a table
+                node[key] = child
+                self.copied.add(id(child))
+            node = child
+        self.touched = True
+        return node
+
+
+class UnitKind:
+    """A unit of a character: the fields of BagBoardDB.chars[character] that one reading sets (the addon's UNITS).
+    A record of the type has c (the character), at and the fields. The newest reading replaces all of its fields;
+    one it lacks is gone. In the snapshot the stamp is chars[character].stamps[type]; a character without one (an
+    addon from before the stamps), or with one older than its field fallback (an older addon kept it from the saved
+    file), counts as read at the fallback, before every session of that second."""
+
+    def __init__(self, kind, fields, fallback="updated"):
+        self.kind, self.fields, self.fallback = kind, tuple(fields), fallback
+
+    def observations(self, data):
+        """[(address, value)] of a record's payload: what it observed, and where."""
+        c = data.get("c")
+        if not (isinstance(c, str) and 0 < len(c) <= 100):
+            return []
+        return [([c], {f: data[f] for f in self.fields if f in data})]
+
+    def snapshot_stamp(self, db, address):
+        chars = db.get("chars") if isinstance(db, dict) else None
+        char = chars.get(address[0]) if isinstance(chars, dict) else None
+        if not isinstance(char, dict):
+            return None
+        stamps = char.get("stamps")
+        stamp = stamps.get(self.kind) if isinstance(stamps, dict) else None
+        at = char.get(self.fallback)
+        at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+        # The addon sets the fallback field and the stamp in the same reading. A fallback newer than the stamp was
+        # set by an older addon, which kept the stamp of an earlier one from the saved file.
+        if isinstance(stamp, dict) and (at is None or stamp_order(stamp)[0] >= at):
+            return stamp
+        return {"at": at, "session": "", "seq": 0} if at is not None else None
+
+    def put(self, merged, address, value, stamp):
+        char = merged.node(["chars", address[0]])
+        for field in self.fields:
+            if field in value:
+                char[field] = from_stream(value[field])
+            else:
+                char.pop(field, None)
+        merged.node(["chars", address[0], "stamps"])[self.kind] = dict(stamp)
+
+
+class FactKind:
+    """A keyed fact: one key in maps of a table of BagBoardDB, for example a price, prices[house].p[item].
+    container(payload) gives the path to that table (a list of keys, None for a payload to pass over), key(payload)
+    the key; values maps payload fields to the maps of the table they go into. The newest reading replaces the key in
+    every one of those maps (where it lacks the field, the key goes from that map); other keys stay. In the snapshot
+    the stamp is table[stamps][key]; without one, or with one older than table[fallback] (when the whole table was
+    last read; an older addon keeps the stamps it does not write), the fallback, before every session of that
+    second. Not used by a record type yet: written for the price facts (docs/stream.md)."""
+
+    def __init__(self, kind, container, key, values, stamps="stamps", fallback="at"):
+        self.kind, self.container, self.key, self.values = kind, container, key, dict(values)
+        self.stamps, self.fallback = stamps, fallback
+
+    def observations(self, data):
+        path, key = self.container(data), self.key(data)
+        if not path or not isinstance(key, (int, str)) or isinstance(key, bool):
+            return []
+        return [(list(path) + [key], {f: data[f] for f in self.values if f in data})]
+
+    def snapshot_stamp(self, db, address):
+        node = db
+        for part in address[:-1]:
+            node = node.get(part) if isinstance(node, dict) else None
+        if not isinstance(node, dict):
+            return None
+        stamps = node.get(self.stamps)
+        stamp = stamps.get(address[-1]) if isinstance(stamps, dict) else None
+        at = node.get(self.fallback)
+        at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+        if isinstance(stamp, dict) and (at is None or stamp_order(stamp)[0] >= at):
+            return stamp
+        return {"at": at, "session": "", "seq": 0} if at is not None else None
+
+    def put(self, merged, address, value, stamp):
+        path, key = address[:-1], address[-1]
+        for field, name in self.values.items():
+            table = merged.node(path + [name])
+            if field in value:
+                table[key] = from_stream(value[field])
+            else:
+                table.pop(key, None)
+        merged.node(path + [self.stamps])[key] = dict(stamp)
+
+
+# The record types that carry state, merged with the snapshot by game_state(): adding one is an entry here (and
+# the addon's side, see docs/stream.md). Record types not listed are journaled only.
+KINDS = {kind.kind: kind for kind in (
+    UnitKind("char", ("name", "realm", "class", "classFile", "race", "faction", "locale", "ruleset", "region", "bags",
+                      "slots", "free", "equipped", "items", "questLog", "skills", "talents", "level", "money", "questie",
+                      "auctionator", "addonVersion", "addonBuild", "updated")),
+)}
+
+
+def merge_state(db, latest):
+    """The current state: the snapshot db (BagBoardDB as parse_saved() reads it, or None) merged with the stream's
+    newest observations (Stream.latest()), unit by unit and fact by fact, the newest observation winning. Returns
+    (the merged db or None, [(store key, entry)] the snapshot has caught up with). db itself is not changed."""
+    merged, stale = Merged(db), []
+    for key, entry in sorted(latest.items()):
+        kind = KINDS.get(entry.get("type"))
+        if not kind:
+            continue
+        stamp = {"at": entry.get("at"), "session": entry.get("session"), "seq": entry.get("seq")}
+        have = kind.snapshot_stamp(db, entry["addr"]) if isinstance(db, dict) else None
+        if have is not None and stamp_order(have) >= stamp_order(stamp):
+            stale.append((key, entry))      # equal: the same reading; older: the snapshot has a newer one
+            continue
+        kind.put(merged, entry["addr"], entry["value"], stamp)
+    return (merged.root if isinstance(db, dict) or merged.touched else None), stale
 
 
 def journal_file(when):
@@ -1525,16 +1704,22 @@ class Stream:
     Reader: only complete lines (ending in "\\n" or "\\r\\n"); every line without the addon's prefix (the client's own,
     other addons', the padding) is left alone. The file starts over at every game start: when it is shorter than
     the place read up to, or its first line changed, it is read from the beginning. At the helper's start the whole
-    file is read; the store says which records are known already.
+    file is read; the store says which records are known already. A record in several parts is put together by
+    session and seq; parts of one that stays incomplete are dropped when its session ends or the file starts over.
     Store (bagboard-stream.json): {"version": 1, "sessions": {session: {char, seq (highest seen), read, start,
-    addon, build, end}}}; it survives restarts of the helper and of the game.
+    addon, build, end}}, "latest": {key: {type, addr, at, session, seq, value}}}: per unit or fact (KINDS; key is
+    the JSON of [type] + addr) the newest observation the stream brought, until the snapshot has one as new
+    (forget()). It survives restarts of the helper and of the game.
     Journal: every record not seen before (by session and seq), with the time it was read.
-    Records: start and end (session control), edit (a decision changed in game, into the notes at once). Other
-    types are journaled and otherwise left alone; other protocol versions are skipped."""
+    Records: start and end (session control), edit (a decision changed in game, into the notes at once), the KINDS
+    (into the store). Other types are journaled and otherwise left alone; other protocol versions are skipped."""
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()            # one look at the log at a time
+        self.state_lock = threading.Lock()      # the store; held only briefly, never while taking another lock
         self.path, self.pos, self.head = None, 0, b""
+        self.parts = {}                         # (session, seq) -> {type, total, pieces: {part: bytes}}
+        self.generation = 0                     # goes up whenever latest changes
         self.store = self.load()
 
     @staticmethod
@@ -1543,12 +1728,15 @@ class Stream:
             with open(STREAM_STORE, "r", encoding="utf-8") as f:
                 store = json.load(f)
             if isinstance(store, dict) and store.get("version") == 1 and isinstance(store.get("sessions"), dict):
+                if not isinstance(store.get("latest"), dict):
+                    store["latest"] = {}
                 return store
         except (OSError, ValueError):
             pass
-        return {"version": 1, "sessions": {}}
+        return {"version": 1, "sessions": {}, "latest": {}}
 
     def save(self, now):
+        """Writes the store; call it holding state_lock."""
         sessions = self.store["sessions"]
         for key in [k for k, v in sessions.items() if now - v.get("read", 0) > STREAM_KEEP]:
             del sessions[key]
@@ -1557,58 +1745,100 @@ class Stream:
             json.dump(self.store, f, ensure_ascii=False, indent=1)
         os.replace(STREAM_STORE + ".tmp", STREAM_STORE)
 
+    def latest(self):
+        """(generation, {key: entry}): the newest observation per unit and fact; entries are never changed in place."""
+        with self.state_lock:
+            return self.generation, dict(self.store["latest"])
+
+    def forget(self, entries):
+        """Drops entries (from latest()) the snapshot has caught up with, unless a newer one came meanwhile."""
+        with self.state_lock:
+            latest, gone = self.store["latest"], 0
+            for key, entry in entries:
+                if latest.get(key) is entry:
+                    del latest[key]
+                    gone += 1
+            if gone:
+                self.save(time.time())
+
     def read_lines(self):
-        """The complete lines added to the log since the last look, and the place read up to before them."""
+        """The complete lines added to the log since the last look, the place read up to before them, and whether the
+        file started over."""
         path = os.path.join(GAME, "Logs", "General.log") if GAME else None
+        restarted = False
         if path != self.path:
-            self.path, self.pos, self.head = path, 0, b""
+            self.path, self.pos, self.head, restarted = path, 0, b"", True
         before = self.pos
         try:
             with open(path, "rb") as f:
                 size = os.fstat(f.fileno()).st_size
                 if size < self.pos or (self.head and f.read(len(self.head)) != self.head):
                     self.pos, self.head, before = 0, b"", 0        # a new game start emptied the file
+                    restarted = True
                 f.seek(self.pos)
                 data = f.read()
         except (OSError, TypeError):
-            return [], before
+            return [], before, restarted
         end = data.rfind(b"\n")
         if end < 0:
-            return [], before
+            return [], before, restarted
         if not self.head and self.pos == 0:
             first = data.find(b"\n")
             self.head = data[:min(first + 1, 256)]
         self.pos += end + 1
-        return data[:end + 1].split(b"\n")[:-1], before
+        return data[:end + 1].split(b"\n")[:-1], before, restarted
 
     @staticmethod
     def parse(line):
-        """A record of the addon, or None for any other line."""
+        """A part of a record of the addon, (session, seq, type, part, total, payload bytes), or None for any other line."""
         m = STREAM_LINE.search(line.rstrip(b"\r"))
         if not m or int(m.group(1)) != STREAM_PROTOCOL:
             return None
         r = STREAM_RECORD.match(m.group(2))
-        if not r or (int(r.group(4)), int(r.group(5))) != (1, 1):
-            return None         # records in several parts are not written yet
+        if not r:
+            return None
+        part, total = int(r.group(4)), int(r.group(5))
+        if not 1 <= part <= total <= STREAM_PARTS:
+            return None
+        return r.group(1).decode("ascii"), int(r.group(2)), r.group(3).decode("ascii"), part, total, r.group(6)
+
+    def assemble(self, piece):
+        """The record a part completes: {session, seq, type, char, at, data}, or None (more parts to come, not JSON)."""
+        session, seq, kind, part, total, text = piece
+        if total > 1:
+            held = self.parts.get((session, seq))
+            if not held or (held["type"], held["total"]) != (kind, total):
+                held = self.parts[(session, seq)] = {"type": kind, "total": total, "pieces": {}}
+            held["pieces"][part] = text
+            if len(held["pieces"]) < total:
+                return None
+            del self.parts[(session, seq)]
+            text = b"".join(held["pieces"][i] for i in range(1, total + 1))
         try:
-            data = json.loads(r.group(6).decode("utf-8"))
+            data = json.loads(text.decode("utf-8"))
         except ValueError:
             return None
         if not isinstance(data, dict):
             return None
-        return {"session": r.group(1).decode("ascii"), "seq": int(r.group(2)), "type": r.group(3).decode("ascii"),
-                "char": data.get("c"), "at": data.get("at"), "data": data}
+        return {"session": session, "seq": seq, "type": kind, "char": data.get("c"), "at": data.get("at"), "data": data}
 
     def poll(self):
         """Reads what is new in the log and takes it over. Returns the number of new records."""
         with self.lock:
-            lines, before = self.read_lines()
+            lines, before, restarted = self.read_lines()
+            if restarted:
+                self.parts.clear()
             now = time.time()
-            sessions = json.loads(json.dumps(self.store["sessions"]))     # changed only once all is taken over
-            fresh = []
-            for record in filter(None, map(self.parse, lines)):
-                known = sessions.get(record["session"])
-                if known and record["seq"] <= known.get("seq", 0):
+            with self.state_lock:
+                sessions = json.loads(json.dumps(self.store["sessions"]))     # changed only once all is taken over
+                latest = dict(self.store["latest"])
+            fresh, newer = [], {}
+            for piece in filter(None, map(self.parse, lines)):
+                known = sessions.get(piece[0])
+                if known and piece[1] <= known.get("seq", 0):
+                    continue
+                record = self.assemble(piece)
+                if not record:
                     continue
                 session = sessions.setdefault(record["session"], {})
                 session.update(seq=record["seq"], read=now)
@@ -1618,6 +1848,17 @@ class Stream:
                     session.update(start=record["at"], addon=record["data"].get("v"), build=record["data"].get("b"))
                 elif record["type"] == "end":
                     session["end"] = record["seq"]
+                    for held in [k for k in self.parts if k[0] == record["session"]]:
+                        del self.parts[held]        # parts of a record that stayed incomplete
+                kind = KINDS.get(record["type"])
+                if kind and isinstance(record["at"], (int, float)) and not isinstance(record["at"], bool):
+                    for address, value in kind.observations(record["data"]):
+                        key = json.dumps([record["type"]] + address, ensure_ascii=False)
+                        entry = {"type": record["type"], "addr": address, "at": record["at"],
+                                 "session": record["session"], "seq": record["seq"], "value": value}
+                        have = newer.get(key) or latest.get(key)
+                        if not have or stamp_order(entry) > stamp_order(have):
+                            newer[key] = entry
                 fresh.append(dict(record, read=now))
             if not fresh:
                 return 0
@@ -1633,8 +1874,15 @@ class Stream:
                     f.write(json.dumps({"read": round(r["read"], 3), "session": r["session"], "seq": r["seq"],
                                         "type": r["type"], "char": r["char"], "at": r["at"], "data": r["data"]},
                                        ensure_ascii=False) + "\n")
-            self.store["sessions"] = sessions
-            self.save(now)
+            with self.state_lock:
+                self.store["sessions"] = sessions
+                current = self.store["latest"]
+                for key, entry in newer.items():
+                    if key not in current or stamp_order(entry) > stamp_order(current[key]):
+                        current[key] = entry
+                if newer:
+                    self.generation += 1
+                self.save(now)
             return len(fresh)
 
 

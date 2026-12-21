@@ -90,8 +90,22 @@ local STREAM_PROTOCOL = 1
 local PAD_LINE = "BBPAD" .. string.rep("0", 3995)      -- 25 of these (100 KB) make the client write its log
 local PAD_LINES = 25
 local URGENT_WAIT = 1            -- an urgent record waits this long for others to join its batch
+local UNIT_WAIT = 30             -- a unit goes out within this many seconds of its reading
 local PAD_GAP = 2                -- seconds between two paddings at least
-local stream = { pending = {}, sent = 0 }   -- lines not written yet; records written; lastPad, flushAt (GetTime)
+local PART_BYTES = 1600          -- payload bytes per line at most (lines of 2,000 bytes arrived whole, Dec 2026)
+-- pending: records not written yet ({kind, session, seq, payload}); units: the pending record of each unit kind, which
+-- a later reading of that unit replaces; sent: records written; lastPad, flushAt (GetTime), lastWrite (time()).
+local stream = { pending = {}, units = {}, sent = 0 }
+
+-- The units: the fields of this character's table (BagBoardDB.chars[character]) that one reading sets, sent and
+-- merged whole (docs/stream.md). A reading stamps the unit with {at, session, seq}, kept in C.stamps[kind] for the
+-- snapshot; stampUnit() below. Adding a unit: an entry here and a stampUnit() call where it is read, plus the
+-- same entry in the helper's UNITS.
+local UNITS = {
+  char = { "name", "realm", "class", "classFile", "race", "faction", "locale", "ruleset", "region", "bags", "slots",
+           "free", "equipped", "items", "questLog", "skills", "talents", "level", "money", "questie", "auctionator",
+           "addonVersion", "addonBuild", "updated" },
+}
 
 local JSON_ESCAPES = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
 local function jsonString(s)
@@ -135,8 +149,30 @@ local function nextSeq()
   return DB.seq
 end
 
+-- A record's lines: the payload cut into parts of at most PART_BYTES, never inside a UTF-8 character and never
+-- next to a space (should the client trim its lines), all with the record's seq.
+local function recordLines(r)
+  local json, pieces, i = toJSON(r.payload), {}, 1
+  while i <= #json do
+    local j = math.min(i + PART_BYTES - 1, #json)
+    while j > i + PART_BYTES / 2 and j < #json do
+      local after = json:byte(j + 1)
+      if json:byte(j) ~= 32 and after ~= 32 and (after < 128 or after >= 192) then break end
+      j = j - 1
+    end
+    pieces[#pieces + 1] = json:sub(i, j)
+    i = j + 1
+  end
+  local lines = {}
+  for k, piece in ipairs(pieces) do
+    lines[k] = string.format("BagBoard/%d %s %d %s %d/%d %s", STREAM_PROTOCOL, r.session, r.seq, r.kind, k, #pieces, piece)
+  end
+  return lines
+end
+
 local schedule
--- Writes what is pending, then the padding. Without force at most one padding every PAD_GAP seconds; force (at
+-- Writes what is pending, in the order of seq (the helper takes a seq not above the highest it has seen of the
+-- session for one it knows), then the padding. Without force at most one padding every PAD_GAP seconds; force (at
 -- logout) writes at once, also with nothing pending: a timer would no longer run.
 local function flush(force)
   stream.flushAt = nil
@@ -146,12 +182,15 @@ local function flush(force)
     schedule(stream.lastPad + PAD_GAP - now)
     return
   end
-  local lines = stream.pending
-  stream.pending = {}
+  local records = stream.pending
+  stream.pending, stream.units = {}, {}
   if not canLog() then return end
-  for _, line in ipairs(lines) do pcall(C_Log.LogMessage, line) end
+  table.sort(records, function(a, b) return a.seq < b.seq end)
+  for _, r in ipairs(records) do
+    for _, line in ipairs(recordLines(r)) do pcall(C_Log.LogMessage, line) end
+  end
   for _ = 1, PAD_LINES do pcall(C_Log.LogMessage, PAD_LINE) end
-  stream.sent = stream.sent + #lines
+  stream.sent = stream.sent + #records
   stream.lastPad, stream.lastWrite = now, time()
 end
 
@@ -170,17 +209,39 @@ local function emit(kind, payload, seq)
   seq = seq or nextSeq()
   payload.c = payload.c or charKey
   payload.at = payload.at or time()
-  stream.pending[#stream.pending + 1] = string.format("BagBoard/%d %s %d %s 1/1 %s", STREAM_PROTOCOL, DB.session,
-    seq, kind, toJSON(payload))
+  stream.pending[#stream.pending + 1] = { kind = kind, session = DB.session, seq = seq, payload = payload }
   schedule(URGENT_WAIT)
   return seq
+end
+
+-- A reading of a unit (UNITS) of this character, at the end of reading it: stamps it in C.stamps[kind] and queues
+-- it, to be written within UNIT_WAIT seconds; a later reading replaces the one still waiting. The payload holds
+-- the fields as they are now and is turned into JSON only when written.
+local function stampUnit(kind)
+  local fields = UNITS[kind]
+  if not (C and DB and fields) then return end
+  local stamp = { at = time(), session = DB.session, seq = nextSeq() }
+  C.stamps = type(C.stamps) == "table" and C.stamps or {}
+  C.stamps[kind] = stamp
+  if not DB.session then return end
+  local payload = { c = charKey, at = stamp.at }
+  for _, field in ipairs(fields) do payload[field] = C[field] end
+  local r = stream.units[kind]
+  if r then
+    r.seq, r.payload = stamp.seq, payload
+  else
+    r = { kind = kind, session = DB.session, seq = stamp.seq, payload = payload }
+    stream.units[kind] = r
+    stream.pending[#stream.pending + 1] = r
+  end
+  schedule(UNIT_WAIT)
 end
 
 -- A new session at every login and /reload; its start record names the addon.
 local function startSession(version, build)
   DB.session = string.format("%d-%04x", time(), math.random(0, 65535))
   DB.seq = 0
-  stream.pending, stream.sent = {}, 0
+  stream.pending, stream.units, stream.sent = {}, {}, 0
   emit("start", { v = version, b = build })
 end
 
@@ -1000,6 +1061,7 @@ local function scan()
   C.auctionator = auctionatorAPI() and true or false
   C.addonVersion, C.addonBuild = addonVersion()
   C.updated = time()
+  stampUnit("char")
 
   if pendingItems then requestScan(2) end
 end

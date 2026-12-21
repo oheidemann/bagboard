@@ -21,8 +21,11 @@ for the format.
 - **seq**: counts every reading of the session, streamed or not, from 1. The addon keeps the latest in `BagBoardDB.seq`.
   A record is known by session and seq. Parts of one record share its seq.
 - **Type**: lower case letters, digits and `_`.
-- **part/total**: always `1/1` so far. The helper drops anything else until records in several parts are written
-  (a payload above 1,600 bytes is to be split, with the same seq).
+- **part/total**: a payload above 1,600 bytes is cut into parts, each a line of its own with the same session, seq and
+  type, `1/3`, `2/3`, `3/3`, written one after another. A cut never falls inside a UTF-8 character or next to a space
+  (in case the client trims its lines). The helper joins the payload texts in the order of the parts; a record is
+  taken only when every part is there. Parts of a record that stays incomplete are dropped when the session's `end`
+  record comes or the file starts over.
 - **Payload**: one JSON object. Every payload has `c` (the character's key, as in `BagBoardDB.chars`) and `at`
   (`time()` when the addon read the game). Objects have sorted keys, number maps are objects, numbers are integers where
   they are whole. Quotes, backslashes and the bytes 0 to 31 are escaped. `|` and UTF-8 are not.
@@ -33,7 +36,9 @@ for the format.
 
 - One writer collects records and writes them in batches. Each batch is followed by one padding: 25 lines of
   4,000 characters (`BBPAD000…`), which make the client write its buffer.
-- An urgent record waits up to 1 second for others to join its batch. There is at most one padding every 2 seconds, so an
+- An urgent record waits up to 1 second for others to join its batch. A unit waits up to 30 seconds from its reading; a
+  later reading of the same unit replaces the one waiting (its seq and payload; the earlier deadline stays). A batch is
+  written in the order of seq. There is at most one padding every 2 seconds, so an
   urgent record is in the file within about 2 seconds (plus the client's half second).
 - At `PLAYER_LOGOUT` (also at `/reload`) the handler itself writes everything pending, the end record and the
   padding. A timer would no longer run.
@@ -53,10 +58,41 @@ for the format.
   `{"read": epoch seconds, "session", "seq", "type", "char", "at", "data": the payload}`. Records of unknown types are
   journaled too. It stays in the personal data folder: never published, never sent anywhere.
 - **Store**: `data/bagboard-stream.json`: `{"version": 1, "sessions": {session: {"char", "seq": highest seen, "read":
-  last read, "start", "addon", "build", "end": seq of the end record}}}`. A session nothing was read from for 90
-  days is dropped. Later tickets add units and facts with their stamps beside `sessions`.
+  last read, "start", "addon", "build", "end": seq of the end record}}, "latest": {key: {"type", "addr", "at",
+  "session", "seq", "value"}}}`. A session nothing was read from for 90 days is dropped. `latest` holds, per unit or
+  keyed fact, the newest observation the stream brought (key: the JSON of `[type] + addr`, for example
+  `["char", "Olpheer - Heathbloke"]`; `value`: the observed fields), until the snapshot has one at least as new.
 - When the notes cannot be written, nothing of that look is journaled or remembered, and the same lines are read
   again at the next look.
+
+## Stamps and the merge
+
+Every observation has a stamp `(at, session, seq)`: `at` is `time()` when the addon read the game, `session` and
+`seq` the reading's. In a record they are the payload's `at` and the line's session and seq; in the snapshot each unit
+keeps its own, `BagBoardDB.chars[character].stamps[unit] = {at = …, session = "…", seq = …}`, and
+`BagBoardDB.session` and `seq` name the reading the snapshot ends with.
+
+The helper's state is the snapshot merged with the store's `latest` (`game_state()`, `merge_state()`), unit by unit
+and fact by fact: the newest observation wins, by `at`, then the session by its start time (the number its ID begins
+with, so a session whose start record was never read is ordered too), then seq. Equal stamps are the same reading.
+It does not matter which way an observation came or which arrived last. A unit replaces the earlier one whole: a
+field it lacks is gone. A fact replaces only its key. A store entry the snapshot has caught up with is dropped.
+
+A snapshot without stamps (an addon before 0.12.0) counts as read at the unit's fallback field (`updated` for
+`char`), before every session of that second; so does one whose stamp is older than that field (an older addon kept
+a newer one's stamp from the saved file).
+
+Adding a unit or a keyed fact changes neither reader nor merge:
+
+- Addon: a unit is an entry in `UNITS` (its fields of the character's table) and a `stampUnit(kind)` call at the end
+  of the reading. A fact goes out with `emit(type, payload)`, its key in the payload, and keeps a stamp per key in
+  its saved table.
+- Helper: an entry in `KINDS`: `UnitKind(type, fields, fallback)` (fields of `chars[c]`, stamp in
+  `chars[c].stamps[type]`), or `FactKind(type, container, key, values, stamps, fallback)` (`container(payload)` the
+  path to a table of `BagBoardDB`, `key(payload)` the key, `values` payload field to map of that table; stamp in
+  `table[stamps][key]`, fallback `table[fallback]`). Both turn a payload into observations (`observations()`);
+  types not in `KINDS` are journaled only.
+- A row in the table below.
 
 ## Records
 
@@ -64,6 +100,7 @@ for the format.
 |---|---|---|---|---|---|---|
 | `start` | `v` addon version (`## Version`), `b` build stamp (`BagBoardBuild`) | session control | session | urgent | `PLAYER_LOGIN`, also after `/reload` | notes the session in the store |
 | `end` | `sent`: records the session wrote, this one included | session control | session | at once, in the logout handler | `PLAYER_LOGOUT` (logout, `/reload`, quitting) | notes the end in the store |
+| `char` | the character unit's fields (the addon's `UNITS.char`): `name`, `realm`, `class`, `classFile`, `race`, `faction`, `locale`, `ruleset`, `region`, `bags`, `slots`, `free`, `equipped`, `items`, `questLog`, `skills`, `talents`, `level`, `money`, `questie`, `auctionator`, `addonVersion`, `addonBuild`, `updated`, as in `BagBoardDB.chars[c]`; `at` is the end of the scan | unit | character | within 30 s, a later scan replacing a waiting one; usually in several parts | every scan (`scan()`: login, bags, money, level, quests, skills, talents, equipment) | newest wins against the snapshot's `stamps.char`, then served and used by the recommendations |
 | `edit` | `id` item ID, `d` decision (`keep`, `forever`, `auction`, `toss`, `twink`, `craft`) or `""` for cleared; `at` is when it was changed | keyed fact | character, item | urgent | Alt+click menu, `/bb keep\|forever\|sell\|twink\|clear`, the sell guard's "Sell and unmark" | into the notes at once, through the in-game decisions guard |
 
 The guard for edits (`take_edits()`): per character, an edit older than the newest one taken over is dropped. From
