@@ -604,6 +604,7 @@
 "use strict";
 
 // ---------- Lua SavedVariables parser ----------
+// Only for the page opened without the helper (a file picked or dropped): the helper sends the data already read.
 function parseSavedVariables(text) {
   let i = 0;
   const n = text.length;
@@ -689,7 +690,7 @@ const DECISIONS = [["", "Undecided"], ["forever", "Keep forever"], ["keep", "Kee
 const NOTES_KEY = "bagboard.notes.v2", NOTES_KEY_V1 = "bagboard.notes.v1";
 const WOWHEAD = "https://www.wowhead.com/forever/de/";
 const $ = id => document.getElementById(id);
-const state = { db: null, charKey: null, handle: null, lastModified: 0, sort: "type", dir: 1, view: "all",
+const state = { db: null, charKey: null, handle: null, lastModified: 0, dataVersion: null, sort: "type", dir: 1, view: "all",
   search: "", type: "", dec: "*", showBank: true, showWorn: true, showDone: false, showKept: false, showRep: false, showIndirect: true, notes: { version: 2, chars: {}, legacy: {} }, twinks: {}, profOrder: [], reasons: {}, recs: null, notesMtime: null, renderPending: false };
 
 // Notes are per character: { version: 2, chars: { character: { itemId: { d, r } } }, legacy: { itemId: { d, r } } }.
@@ -964,7 +965,7 @@ async function saveSettings() {
     if (!r.ok) throw new Error(res.error || "");
     $("settings").close();    // the close handler below makes the page ask the helper again
     installStep = null;
-    state.lastModified = -1;
+    state.dataVersion = null;
   } catch (e) {
     $("set-error").textContent = "Not saved. " + (e.message || "Is the BagBoard helper window still open?");
     $("set-error").classList.remove("hidden");
@@ -972,7 +973,7 @@ async function saveSettings() {
 }
 async function pollServer() {
   try {
-    const { mtime, notes, addon, addonDir, addonUpdated, addonBuild, addonVersion, app, twinks, profOrder, recs, market } = await (await fetch("/mtime")).json();
+    const { mtime, version, notes, addon, addonDir, addonUpdated, addonBuild, addonVersion, app, twinks, profOrder, recs, market } = await (await fetch("/mtime")).json();
     adoptTwinks(twinks, profOrder);
     state.marketState = market || null;
     const marketSeen = market ? market.house + "|" + (market.updatedAt || "") + "|" + market.count : "";
@@ -1001,10 +1002,10 @@ async function pollServer() {
     else if (notesFailed) sendNotes();
     state.helper = mtime ? "ok" : "waiting";
     if (!mtime) { showMsg(""); setStatus(); return; }
-    if (mtime !== state.lastModified) {
+    if (version !== state.dataVersion) {      // the game data changed: the helper sends it already read
       const data = await (await fetch("/data")).json();
-      state.lastModified = data.mtime;
-      loadText(data.text);
+      state.dataVersion = data.version;
+      loadDb(data.db);
       fetchUses();
     } else setStatus();
   } catch (e) {
@@ -2986,7 +2987,10 @@ function setStatus() {
 function loadText(text) {
   let parsed;
   try { parsed = parseSavedVariables(text); } catch (e) { showMsg("Could not read the file: " + e.message); return; }
-  const db = parsed.BagBoardDB;
+  loadDb(parsed.BagBoardDB);
+}
+// The addon's BagBoardDB, from the helper (GET /data) or read from a file by loadText().
+function loadDb(db) {
   if (!db || !db.chars || !Object.keys(db.chars).length) { showMsg("No BagBoard data in this file yet. Log in with the addon enabled, then /bb sync."); return; }
   showMsg("");
   state.db = db;

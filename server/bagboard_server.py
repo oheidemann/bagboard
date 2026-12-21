@@ -61,7 +61,7 @@ NOTE_FIELDS = ("d", "r", "t", "a", "n", "k", "s", "c", "f")  # decision, the pla
 DECISIONS = ("keep", "forever", "auction", "toss", "twink", "craft")
 INGAME = os.path.join(DATA, "bagboard-ingame.json")     # per character, the time of the newest in-game decision taken over
 INGAME_LOCK = threading.Lock()
-INGAME_SEEN = None                  # the saved file that was last looked through: (name, modification time)
+INGAME_SEEN = None                  # the version of the game data that was last looked through
 
 # Recipe list: every profession recipe of the game, with its materials and skill numbers. It comes from the
 # game client's own tables, which wago.tools offers to tools as CSV downloads (see https://wago.tools/llms.txt).
@@ -494,9 +494,14 @@ def lua_text(raw):
     return (out + raw[pos:].encode("utf-8")).decode("utf-8", "replace")
 
 
+class ListTable(dict):
+    """A Lua table written with list entries only ({a, b}, also {}). It is a dict with the keys 1, 2, ... like every
+    table here; page_shape() makes it a list, as the page's own parser does."""
+
+
 def parse_saved(text):
-    """Reads a SavedVariables file: {variable: value}. Lua tables become dicts, list entries get the keys 1, 2, ...
-    Raises ValueError on anything it does not understand."""
+    """Reads a SavedVariables file: {variable: value}. Lua tables become dicts, list entries get the keys 1, 2, ...;
+    a table of list entries only is a ListTable. Raises ValueError on anything it does not understand."""
     tokens, pos = [], 0
     while pos < len(text):
         m = LUA_TOKEN.match(text, pos)
@@ -530,7 +535,7 @@ def parse_saved(text):
             take()
             return {"true": True, "false": False, "nil": None}[tok]
         take("p", "{")
-        table, index = {}, 1
+        table, index, keyed = {}, 1, False
         while tokens[at] != ("p", "}"):
             if tokens[at] == ("p", "["):
                 take()
@@ -538,17 +543,19 @@ def parse_saved(text):
                 take("p", "]")
                 take("p", "=")
                 table[key] = value()
+                keyed = True
             elif tokens[at][0] == "w" and tokens[at + 1] == ("p", "="):
                 key = take()
                 take()
                 table[key] = value()
+                keyed = True
             else:
                 table[index] = value()
                 index += 1
             if tokens[at][0] == "p" and tokens[at][1] in ",;":
                 take()
         take("p", "}")
-        return table
+        return table if keyed else ListTable(table)
 
     found = {}
     try:
@@ -572,25 +579,16 @@ def ingame_applied():
 
 def take_ingame_edits(force=False):
     """Decisions changed in game arrive in the addon's saved file (BagBoardDB.edits[character][item id] =
-    {d, at}). This puts the ones not seen before into the notes, once per change of that file, and remembers
+    {d, at}). This puts the ones not seen before into the notes, once per change of the game data, and remembers
     per character the newest one, which Notes.lua passes on so that the addon can drop them.
     Returns the number of decisions taken over."""
     global INGAME_SEEN
     with INGAME_LOCK:
-        name = saved_file()
-        if not name:
+        game = game_state()
+        if not game.db or (game.version == INGAME_SEEN and not force):
             return 0
-        stamp = (name, os.path.getmtime(name))
-        if stamp == INGAME_SEEN and not force:
-            return 0
-        try:
-            with open(name, "r", encoding="utf-8", errors="replace") as f:
-                edits = (parse_saved(f.read()).get("BagBoardDB") or {}).get("edits")
-        except (OSError, ValueError, AttributeError) as error:
-            print("Could not read in-game decisions from %s: %s" % (name, error))
-            INGAME_SEEN = stamp
-            return 0
-        INGAME_SEEN = stamp
+        INGAME_SEEN = game.version
+        edits = game.db.get("edits")
         applied, changes = ingame_applied(), []
         newest = dict(applied)
         for char, bucket in (edits.items() if isinstance(edits, dict) else []):
@@ -780,24 +778,52 @@ RECS_LOCK = threading.Lock()
 RECS_SEEN = None        # what the recommendations were last worked out from
 RECS_COUNT = 0          # goes up whenever REASONS may have changed; the page asks for them again
 REASONS = {}            # {character: {item id: why its decision is recommended}}, for the page's tooltips
-GAME_DB = (None, None)  # (name, modification time) of the saved file and its BagBoardDB
+GAME_LOCK = threading.Lock()
+GAME_NOW = None         # the game data as last read, a GameState; None before the first look
 
 
-def game_db():
-    """The addon's data, read again only when the saved file changed. None when there is none or it is unreadable."""
-    global GAME_DB
-    name = saved_file()
-    if not name:
-        return None
-    try:
-        stamp = (name, os.path.getmtime(name))
-        if stamp != GAME_DB[0]:
-            with open(name, "r", encoding="utf-8", errors="replace") as f:
-                db = parse_saved(f.read()).get("BagBoardDB")
-            GAME_DB = (stamp, db if isinstance(db, dict) else None)
-    except (OSError, ValueError, AttributeError, RecursionError):
-        return None     # the game is writing it right now: the next look reads it
-    return GAME_DB[1]
+class GameState:
+    """The addon's data as the helper knows it. db: BagBoardDB as parse_saved() reads it (dicts with int keys), or
+    None. body: what GET /data sends, the same data as JSON in the shape the page's own parser gives (lists where the
+    file has list-only tables). version: changes whenever that data changes, "" without data."""
+
+    def __init__(self, stamp=None, db=None):
+        self.stamp, self.db = stamp, db
+        body = json.dumps(page_shape(db), ensure_ascii=False, sort_keys=False)
+        self.version = hashlib.sha1(body.encode("utf-8")).hexdigest()[:16] if db is not None else ""
+        self.body = '{"version": %s, "db": %s}' % (json.dumps(self.version), body)
+
+
+def page_shape(value):
+    if isinstance(value, ListTable):
+        return [page_shape(value[i]) for i in range(1, len(value) + 1)]
+    if isinstance(value, dict):
+        return {key: page_shape(v) for key, v in value.items()}
+    return value
+
+
+def game_state():
+    """The one place the game data comes from, for the page (GET /data), the recommendations and the decisions changed
+    in game. Read again only when the saved file changed. While the file cannot be read (the game is writing it),
+    the last data read from it stays."""
+    global GAME_NOW
+    with GAME_LOCK:
+        name = saved_file()
+        if not name:
+            GAME_NOW = GameState()
+            return GAME_NOW
+        try:
+            stamp = (name, os.path.getmtime(name))
+            if GAME_NOW is None or stamp != GAME_NOW.stamp:
+                with open(name, "r", encoding="utf-8", errors="replace") as f:
+                    db = parse_saved(f.read()).get("BagBoardDB")
+                db = db if isinstance(db, dict) else None
+                GAME_NOW = GameState(stamp, db) if GAME_NOW is None or db != GAME_NOW.db else GAME_NOW
+                GAME_NOW.stamp = stamp
+        except (OSError, ValueError, AttributeError, RecursionError):
+            if GAME_NOW is None or not GAME_NOW.stamp or GAME_NOW.stamp[0] != name:
+                GAME_NOW = GameState()
+        return GAME_NOW
 
 
 def prof_order():
@@ -1352,14 +1378,15 @@ def apply_recommendations():
     priorities or the recipe list changed. Returns True when the notes were changed."""
     global RECS_SEEN, RECS_COUNT, REASONS
     with RECS_LOCK:
-        db, cache = game_db(), (RECIPES.cache if RECIPES else {})
+        game, cache = game_state(), (RECIPES.cache if RECIPES else {})
+        db = game.db
         chars = db.get("chars") if db else None
         if not isinstance(chars, dict) or not isinstance(cache.get("items"), dict):
             return False        # without the recipe list nothing is known, so nothing is taken back either
         chars = {k: c for k, c in chars.items() if isinstance(k, str) and isinstance(c, dict)}
 
         def seen():
-            return (GAME_DB[0], notes_mtime(), json.dumps([TWINKS, PROF_ORDER], sort_keys=True), cache.get("version"))
+            return (game.version, notes_mtime(), json.dumps([TWINKS, PROF_ORDER], sort_keys=True), cache.get("version"))
 
         if seen() == RECS_SEEN:
             return False
@@ -2016,7 +2043,8 @@ class Handler(BaseHTTPRequestHandler):
             name = saved_file()
             updated = update_addon()        # a newer BagBoard brings its addon along
             take_ingame_edits()             # decisions changed in game, after a /reload or logout
-            self.send(200, json.dumps({"mtime": os.path.getmtime(name) if name else 0, "notes": notes_mtime(),
+            self.send(200, json.dumps({"mtime": os.path.getmtime(name) if name else 0, "version": game_state().version,
+                                       "notes": notes_mtime(),
                                        "addon": addon_state(), "addonDir": ADDON_DIR, "addonUpdated": updated,
                                        "addonBuild": addon_build(), "addonVersion": addon_version(), "twinks": TWINKS, "profOrder": prof_order(),
                                        "recs": RECS_COUNT, "market": MARKET.state() if MARKET else None,
@@ -2028,13 +2056,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/reasons":
             self.send(200, json.dumps(REASONS, ensure_ascii=False))
         elif path == "/data":
-            name = saved_file()
-            if not name:
-                self.send(200, json.dumps({"mtime": 0, "text": ""}))
-                return
-            with open(name, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read()
-            self.send(200, json.dumps({"mtime": os.path.getmtime(name), "text": text}))
+            self.send(200, game_state().body)
         elif path == "/uses":
             query = self.path.partition("?")[2]
             raw = next((part[4:] for part in query.split("&") if part.startswith("ids=")), "")
