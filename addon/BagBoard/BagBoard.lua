@@ -95,14 +95,15 @@ local PAD_GAP = 2                -- seconds between two paddings at least
 local PART_BYTES = 1600          -- payload bytes per line at most (lines of 2,000 bytes arrived whole, Dec 2026)
 -- pending: records not written yet ({kind, session, seq, payload}); units: the pending record of each unit kind, which
 -- a later reading of that unit replaces; sent: records written; lastSeq: the seq of the last record written (each
--- record names it as prev, so that the helper can tell a lost line from a seq that was never written);
--- lastPad, flushAt (GetTime), lastWrite (time()).
-local stream = { pending = {}, units = {}, sent = 0 }
+-- record names it as prev, so that the helper can tell a lost line from a seq that was never written); written: per
+-- unit kind, the content of the last one written in this session (unitContent()); lastPad, flushAt (GetTime),
+-- lastWrite (time()).
+local stream = { pending = {}, units = {}, written = {}, sent = 0 }
 
 -- The units: the fields of this character's table (BagBoardDB.chars[character]) that one reading sets, sent and
 -- merged whole (docs/stream.md). A reading stamps the unit with {at, session, seq}, kept in C.stamps[kind] for the
--- snapshot; stampUnit() below. Adding a unit: an entry here and a stampUnit() call where it is read, plus the
--- same entry in the helper's UNITS.
+-- snapshot; stampUnit() below. Adding a unit: an entry here and a stampUnit() call where it is read, plus a
+-- UnitKind in the helper's KINDS.
 local UNITS = {
   char = { "name", "realm", "class", "classFile", "race", "faction", "locale", "ruleset", "region", "bags", "slots",
            "free", "equipped", "items", "questLog", "skills", "talents", "level", "money", "questie", "auctionator",
@@ -175,22 +176,49 @@ local function recordLines(r)
   return lines
 end
 
-local schedule
--- Writes what is pending, in the order of seq (the helper takes a seq not above the highest it has seen of the
--- session for one it knows), then the padding. Without force at most one padding every PAD_GAP seconds; force (at
--- logout) writes at once, also with nothing pending: a timer would no longer run.
-local function flush(force)
-  stream.flushAt = nil
-  if #stream.pending == 0 and not force then return end
-  local now = GetTime()
-  if not force and stream.lastPad and now - stream.lastPad < PAD_GAP then
-    schedule(stream.lastPad + PAD_GAP - now)
-    return
+-- Fields that only say when a unit was read: left out when telling whether its content changed (unitContent()).
+local READ_TIMES = { at = true, prev = true, updated = true, bankUpdated = true }
+
+-- What a unit's payload holds, as text, without the times of its reading (talents carry one of their own).
+local function unitContent(payload)
+  local copy = {}
+  for k, v in pairs(payload) do
+    if not READ_TIMES[k] then
+      if k == "talents" and type(v) == "table" then
+        local t = {}
+        for a, b in pairs(v) do if a ~= "at" then t[a] = b end end
+        v = t
+      end
+      copy[k] = v
+    end
   end
-  local records = stream.pending
+  return toJSON(copy)
+end
+
+-- Takes the pending records, in the order of seq, without the units whose content equals the last one of their kind
+-- written in this session: a reading that changed nothing costs no write and no padding. Its stamp still moves on in
+-- the snapshot (C.stamps), and the helper's copy, the one written before, holds the same content.
+local function takePending()
+  local records, out = stream.pending, {}
   stream.pending, stream.units = {}, {}
-  if not canLog() then return end
   table.sort(records, function(a, b) return a.seq < b.seq end)
+  for _, r in ipairs(records) do
+    if r.unit then
+      local content = unitContent(r.payload)
+      if content ~= stream.written[r.kind] then
+        stream.written[r.kind] = content
+        out[#out + 1] = r
+      end
+    else
+      out[#out + 1] = r
+    end
+  end
+  return out
+end
+
+-- Writes records (in the order of seq), then the padding.
+local function writeRecords(records, now)
+  if not canLog() then return end
   for _, r in ipairs(records) do
     r.payload.prev = stream.lastSeq or 0
     stream.lastSeq = r.seq
@@ -201,8 +229,27 @@ local function flush(force)
   stream.lastPad, stream.lastWrite = now, time()
 end
 
+local schedule
+-- Writes what is pending, in the order of seq (the helper takes a seq not above the highest it has seen of the
+-- session for one it knows), then the padding. Without force at most one padding every PAD_GAP seconds, and none
+-- when nothing is left to write; force (at logout) writes at once, also with nothing pending: a timer would no
+-- longer run.
+local function flush(force)
+  stream.flushAt = nil
+  if #stream.pending == 0 and not force then return end
+  local now = GetTime and GetTime() or 0
+  if not force and stream.lastPad and now - stream.lastPad < PAD_GAP then
+    schedule(stream.lastPad + PAD_GAP - now)
+    return
+  end
+  local records = takePending()
+  if #records == 0 and not force then return end
+  writeRecords(records, now)
+end
+
 -- A flush in delay seconds, unless one comes sooner anyway.
 schedule = function(delay)
+  if not (GetTime and C_Timer) then return end
   local due = GetTime() + delay
   if stream.flushAt and stream.flushAt <= due then return end
   stream.flushAt = due
@@ -279,7 +326,7 @@ local function stampUnit(kind)
   if r then
     r.seq, r.payload = stamp.seq, payload
   else
-    r = { kind = kind, session = DB.session, seq = stamp.seq, payload = payload }
+    r = { kind = kind, session = DB.session, seq = stamp.seq, payload = payload, unit = true }
     stream.units[kind] = r
     stream.pending[#stream.pending + 1] = r
   end
@@ -290,7 +337,7 @@ end
 local function startSession(version, build)
   DB.session = string.format("%d-%04x", time(), math.random(0, 65535))
   DB.seq = 0
-  stream.pending, stream.units, stream.sent, stream.lastSeq, stream.lastWrite = {}, {}, 0, nil, nil
+  stream.pending, stream.units, stream.written, stream.sent, stream.lastSeq, stream.lastWrite = {}, {}, {}, 0, nil, nil
   emit("start", { v = version, b = build })
 end
 
@@ -305,11 +352,18 @@ local function streamStatus()
     or (math.floor(age / 3600) .. " h")) .. " ago."
 end
 
--- At PLAYER_LOGOUT, in the handler itself: everything pending, the end record (sent: how many records the session
--- wrote, this one included) and the padding.
+-- At PLAYER_LOGOUT, in the handler itself: everything pending, the end record and the padding. The end record's
+-- sent: how many records the session wrote, this one included; last: the session's last seq (its own: it is the
+-- last reading, and the snapshot written now ends with it, BagBoardDB.seq).
 local function endSession()
-  if DB and DB.session then emit("end", { sent = stream.sent + #stream.pending + 1 }) end
-  flush(true)
+  stream.flushAt = nil
+  local records = takePending()
+  if DB and DB.session then
+    local seq = nextSeq()
+    records[#records + 1] = { kind = "end", session = DB.session, seq = seq,
+      payload = { c = charKey, at = time(), sent = stream.sent + #records + 1, last = seq } }
+  end
+  writeRecords(records, GetTime and GetTime() or 0)
 end
 
 ---------------------------------------------------------------------------
@@ -1769,7 +1823,6 @@ end
 --            client still write its buffer then? (Without padding it did not, measured 21 Dec 2026.)
 ---------------------------------------------------------------------------
 
-local PROBE_PAD, PROBE_PADS = PAD_LINE, PAD_LINES
 local probeToken = nil           -- set by /bb probe, for the marker at the next /reload or logout
 
 local function probeBody(size)
@@ -1805,8 +1858,8 @@ local function probe(noPad)
   out("probe " .. token .. ": first lines written, the padded one follows in 10 seconds.")
   C_Timer.After(10, function()
     pcall(C_Log.LogMessage, probeLine(token, "padded"))
-    for _ = 1, PROBE_PADS do pcall(C_Log.LogMessage, PROBE_PAD) end
-    out("probe " .. token .. ": padded line written, with " .. PROBE_PADS .. " lines of padding. "
+    for _ = 1, PAD_LINES do pcall(C_Log.LogMessage, PAD_LINE) end
+    out("probe " .. token .. ": padded line written, with " .. PAD_LINES .. " lines of padding. "
       .. "Now /reload or log out: one more line, with padding, tells whether the game still writes its log then.")
   end)
 end

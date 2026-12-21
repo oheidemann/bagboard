@@ -107,6 +107,25 @@ class TheCharacterUnitIsLive(UnitTest):
         self.assertEqual(len(sent), before + 1)
         self.assertEqual(sent[max(sent)]["bags"]["2592"], 7)
 
+    def test_a_scan_that_changes_nothing_writes_nothing_and_the_next_change_is_served(self):
+        helper = self.start_helper()
+        self.game.start()
+        self.game.advance(45)                               # the login scan is out
+        loot(self.game, 2592, 5)
+        self.game.advance(31)
+        self.served(helper, 2592, 5)
+        sent, size = len(self.char_records()), os.path.getsize(self.scratch.log)
+        for _ in range(5):                                  # the same bags, gold and talents, read again later
+            self.game.fire("BAG_UPDATE_DELAYED")
+            self.game.fire("QUEST_LOG_UPDATE")
+            self.game.advance(40)
+        self.assertEqual(len(self.char_records()), sent)
+        self.assertEqual(os.path.getsize(self.scratch.log), size)  # no padding either
+        unloot(self.game)
+        self.game.advance(31)
+        self.assertEqual(len(self.char_records()), sent + 1)
+        self.served(helper, 2592, None)
+
     def test_a_unit_in_several_parts_arrives_whole(self):
         helper = self.start_helper()
         self.game.start()
