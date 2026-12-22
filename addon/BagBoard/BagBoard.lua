@@ -1647,18 +1647,122 @@ end
 local function buybackList()
   local n = plain(try(GetNumBuybackItems))
   if type(n) ~= "number" then return nil end
-  local sigs, ids, links, counts = {}, {}, {}, {}
+  local sigs, ids, links, counts, prices = {}, {}, {}, {}, {}
   for i = 1, n do
     local link = plain(try(GetBuybackItemLink, i))
     local id = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
     if not id and C_MerchantFrame then id = plain(try(C_MerchantFrame.GetBuybackItemID, i)) end
-    local _, _, _, count = try(GetBuybackItemInfo, i)
+    local _, _, price, count = try(GetBuybackItemInfo, i)
     ids[i] = type(id) == "number" and id or 0
     links[i] = type(link) == "string" and link or false
     counts[i] = type(plain(count)) == "number" and count or false
+    prices[i] = type(plain(price)) == "number" and price or false
     sigs[i] = ids[i] .. ":" .. tostring(plain(count))
   end
-  return sigs, ids, links, counts
+  return sigs, ids, links, counts, prices
+end
+
+-- Merchant events (docs/stream.md, "Records"): buy, sell, buyback and repair, each with the merchant's NPC ID and
+-- name (npc, npcName). Sales and buybacks are seen in the buyback list, as the sell guard watches it: an entry new
+-- at its end is a sale (one per stack, money: what the merchant paid), an entry gone from it was bought back. What
+-- the addon sells or buys back itself says why: "toss" (the automatic selling of Toss items), "guard" (the sell
+-- guard's buyback and its resale after "Sell it"). Purchases and repairs come from hooks on BuyMerchantItem and
+-- RepairAllItems.
+local merchantWho = nil          -- { npc, npcName } of the merchant whose window is open
+local buybackSeen = nil          -- the buyback list as last seen: { ids, counts, prices }, for what was bought back
+local selling = { toss = {}, guard = {} }    -- why -> itemID -> stacks the addon is selling just now
+local guardTaking = {}           -- itemID -> stacks the sell guard is buying back just now
+
+local function noteMerchant()
+  local npc = merchantNpc()
+  local name = npc and plain(try(UnitName, "npc"))
+  merchantWho = npc and { npc = npc, npcName = type(name) == "string" and name or nil } or nil
+end
+local function merchantFields(fields)
+  if merchantWho then fields.npc, fields.npcName = merchantWho.npc, merchantWho.npcName end
+  return fields
+end
+local function mark(marks, id, by)
+  marks[id] = (marks[id] or 0) + by
+  if marks[id] <= 0 then marks[id] = nil end
+end
+local function takeMark(marks, id)
+  if not marks[id] then return false end
+  mark(marks, id, -1)
+  return true
+end
+local function entryFields(id, count, money, moneyField, marks, why)
+  local fields = { item = id ~= 0 and id or nil, count = count or nil, why = marks and takeMark(marks, id) and why or nil }
+  fields[moneyField] = money or nil
+  return merchantFields(fields)
+end
+local function recordSale(id, count, money)
+  local why = (takeMark(selling.toss, id) and "toss") or (takeMark(selling.guard, id) and "guard") or nil
+  local fields = entryFields(id, count, money, "money")
+  fields.why = why
+  recordEvent("sell", fields)
+end
+-- The list is shorter than before: what is missing was bought back. Nothing is recorded when the rest of the list
+-- does not match the old one in order (something else changed as well).
+local function recordBuybacks(old, was, sigs)
+  if not was then return end
+  local j, gone = 1, {}
+  for i = 1, #old do
+    if sigs[j] == old[i] then j = j + 1 else gone[#gone + 1] = i end
+  end
+  if j ~= #sigs + 1 then return end
+  for _, i in ipairs(gone) do
+    recordEvent("buyback", entryFields(was.ids[i], was.counts[i], was.prices[i], "price", guardTaking, "guard"))
+  end
+end
+local function noteBuy(index, quantity)
+  if not merchantOpen then return end
+  index, quantity = plain(index), plain(quantity)
+  local id = plain(try(GetMerchantItemID, index))
+  if type(id) ~= "number" then return end
+  local price, stack, extended
+  local info = C_MerchantFrame and try(C_MerchantFrame.GetItemInfo, index)
+  if type(info) == "table" then
+    price, stack, extended = plain(info.price), plain(info.stackCount), plain(info.hasExtendedCost)
+  else
+    local _, _, p, q, _, _, _, e = try(GetMerchantItemInfo, index)
+    price, stack, extended = plain(p), plain(q), plain(e)
+  end
+  stack = type(stack) == "number" and stack > 0 and stack or 1
+  local count = type(quantity) == "number" and quantity > 0 and quantity or stack
+  local cost = type(price) == "number" and math.floor(price * count / stack + 0.5) or nil
+  local money = plain(try(GetMoney))
+  if cost and type(money) == "number" and cost > money then return end       -- the client refuses it
+  local costs
+  if extended then
+    for k = 1, plain(try(GetMerchantItemCostInfo, index)) or 0 do
+      local _, value, link = try(GetMerchantItemCostItem, index, k)
+      value, link = plain(value), plain(link)
+      if type(value) == "number" and type(link) == "string" then
+        local currency, item = tonumber(link:match("currency:(%d+)")), tonumber(link:match("item:(%d+)"))
+        costs = costs or {}
+        costs[#costs + 1] = { currency = currency, item = item, count = math.floor(value * count / stack + 0.5) }
+      end
+    end
+  end
+  recordEvent("buy", merchantFields({ item = id, count = count, price = cost, costs = costs }))
+end
+local function noteRepair(guild)
+  if not merchantOpen then return end
+  local cost, can = try(GetRepairAllCost)
+  cost, guild = plain(cost), plain(guild) and true or nil
+  if type(cost) ~= "number" or cost <= 0 or plain(can) == false then return end
+  local money = plain(try(GetMoney))
+  if not guild and type(money) == "number" and cost > money then return end
+  recordEvent("repair", merchantFields({ cost = cost, guild = guild }))
+end
+local function hookMerchant()
+  if type(BuyMerchantItem) == "function" then
+    hooksecurefunc("BuyMerchantItem", function(index, quantity) pcall(noteBuy, index, quantity) end)
+  end
+  if type(RepairAllItems) == "function" then
+    hooksecurefunc("RepairAllItems", function(guild) pcall(noteRepair, guild) end)
+  end
 end
 
 -- Sells the stack that was just bought back: the one of that size, or the item's only stack. When it cannot be
@@ -1680,7 +1784,10 @@ local function sellAgain(data)
     end
   end
   local stack = exact or (#stacks == 1 and stacks[1]) or nil
-  if not (stack and pcall(use, stack[1], stack[2])) then
+  if stack then mark(selling.guard, data.id, 1) end
+  local sold = stack and pcall(use, stack[1], stack[2])
+  if stack and not sold then mark(selling.guard, data.id, -1) end
+  if not sold then
     out("sell " .. data.name .. " again yourself. It is allowed until you close the merchant window.")
   end
 end
@@ -1720,12 +1827,16 @@ local function askSell(id, link, decision, undone, count, have, keep)
 end
 
 local function checkSales()
-  if not merchantOpen or (DB and DB.noSellGuard) then return end
-  local sigs, ids, links, counts = buybackList()
+  if not merchantOpen then return end
+  local sigs, ids, links, counts, prices = buybackList()
   if not sigs then return end
-  local old = buyback
-  buyback = sigs
-  if not old or #sigs < #old then return end      -- first look, or something was bought back
+  local old, was = buyback, buybackSeen
+  buyback, buybackSeen = sigs, { ids = ids, counts = counts, prices = prices }
+  if not old then return end                      -- first look
+  if #sigs < #old then                            -- something was bought back
+    recordBuybacks(old, was, sigs)
+    return
+  end
   -- Sold items are added at the end; once the list is full the oldest drop off the front. Find how far the
   -- old list moved up: what lies behind it is newly sold.
   local shift = 0
@@ -1737,6 +1848,8 @@ local function checkSales()
     if same then break end
     shift = shift + 1
   end
+  for i = #old - shift + 1, #sigs do recordSale(ids[i], counts[i], prices[i]) end
+  if DB and DB.noSellGuard then return end
   for i = #sigs, #old - shift + 1, -1 do          -- last one first, so that the numbers below stay valid
     local id = ids[i]
     local note = noteFor(id)
@@ -1748,7 +1861,10 @@ local function checkSales()
     end
     if undo then
       local can = type(BuybackItem) == "function"
-      if can then pcall(BuybackItem, i) end
+      if can then
+        mark(guardTaking, id, 1)
+        if not pcall(BuybackItem, i) then mark(guardTaking, id, -1) end
+      end
       askSell(id, links[i], note.d, can, counts[i], have or nil, note.k)
     end
   end
@@ -1823,7 +1939,9 @@ sellToss = function(run)
       if part and not run.tried[where] and not plain(info.isLocked) and step < SELL_BATCH then
         run.tried[where] = true
         step = step + 1
+        mark(selling.toss, id, 1)
         local n = sellPart(bag, slot, part)
+        if n == 0 then mark(selling.toss, id, -1) end
         logSale({ e = "part", id = id, want = part, n = n, stack = stack })
         if n > 0 then
           run.stacks = run.stacks + 1
@@ -1847,7 +1965,9 @@ sellToss = function(run)
         else
           run.tried[where] = true          -- once per merchant visit, also when the sale did not work
           step = step + 1
+          mark(selling.toss, id, 1)
           local used = pcall(use, bag, slot)
+          if not used then mark(selling.toss, id, -1) end
           if surplus then logSale({ e = "stack", id = id, n = plain(info.stackCount) or 1, ok = used }) end
           if used then
             run.stacks = run.stacks + 1
@@ -2096,6 +2216,7 @@ function handlers.PLAYER_LOGIN()
   if not DB.hideButton then makeButton():Show() end
   pcall(hookTooltips)
   if hooksecurefunc then pcall(hookAuctionator) end
+  if hooksecurefunc then pcall(hookMerchant) end
   if hooksecurefunc and HandleModifiedItemClick then
     pcall(hooksecurefunc, "HandleModifiedItemClick", function(link) pcall(onModifiedItemClick, link) end)
   end
@@ -2121,7 +2242,8 @@ function handlers.BANKFRAME_OPENED() bankOpen = true; requestScan() end
 function handlers.BANKFRAME_CLOSED() bankOpen = false end
 function handlers.MERCHANT_SHOW()
   merchantOpen = true
-  buyback = nil
+  buyback, buybackSeen = nil, nil
+  pcall(noteMerchant)
   guardSales()                   -- remembers what is in the buyback list already
   sellTossed()
   requestMerchantScan(0.5)
@@ -2132,8 +2254,9 @@ function handlers.MERCHANT_UPDATE()
 end
 function handlers.MERCHANT_CLOSED()
   merchantOpen = false
-  buyback = nil
+  buyback, buybackSeen = nil, nil
   sellAllowed = {}
+  merchantWho, selling, guardTaking = nil, { toss = {}, guard = {} }, {}
 end
 -- Auctionator has just scanned, or at least looked at, the auction house.
 function handlers.AUCTION_HOUSE_CLOSED() C_Timer.After(1, function() pcall(scanPrices) end) end

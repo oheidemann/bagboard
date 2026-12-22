@@ -130,26 +130,38 @@ function hooksecurefunc(name, fn, post)
   if type(name) == "table" then        -- hooksecurefunc(table, "method", fn)
     local t, m, orig = name, fn, name[fn]
     t[m] = function(...) local r = { orig(...) }; post(...); return unpack(r) end
-  elseif name == "HandleModifiedItemClick" then MODHOOKS[#MODHOOKS+1] = fn end
+  elseif name == "HandleModifiedItemClick" then MODHOOKS[#MODHOOKS+1] = fn
+  elseif type(_G[name]) == "function" then     -- any other global: fn runs after it, with the same arguments
+    local orig = _G[name]
+    _G[name] = function(...) local r = { orig(...) }; fn(...); return unpack(r) end
+  end
 end
 function MODCLICK(link) MODHOOKS[#MODHOOKS](link) end
 -- Merchant: a buyback list that holds at most 12 sold items, and the confirm dialog.
 BUYBACK, POPUPS, StaticPopupDialogs = {}, {}, {}
-function sell(id, count) BUYBACK[#BUYBACK+1] = { id = id, count = count or 1 }; if #BUYBACK > 12 then table.remove(BUYBACK, 1) end; fire("MERCHANT_UPDATE") end
+-- sell(): a stack sold, price what the merchant paid for it (10c when not given).
+function sell(id, count, price) BUYBACK[#BUYBACK+1] = { id = id, count = count or 1, price = price or 10 }; if #BUYBACK > 12 then table.remove(BUYBACK, 1) end; fire("MERCHANT_UPDATE") end
 function GetNumBuybackItems() return #BUYBACK end
 function GetBuybackItemLink(i) return BUYBACK[i] and ("|cffffffff|Hitem:" .. BUYBACK[i].id .. "::::|h[Item " .. BUYBACK[i].id .. "]|h|r") end
-function GetBuybackItemInfo(i) local b = BUYBACK[i]; if b then return "Item " .. b.id, 0, 10, b.count end end
-function BuybackItem(i) print("(mock) bought back item " .. BUYBACK[i].id); table.remove(BUYBACK, i); fire("MERCHANT_UPDATE") end
+function GetBuybackItemInfo(i) local b = BUYBACK[i]; if b then return "Item " .. b.id, 0, b.price, b.count end end
+function BuybackItem(i)
+  local b = BUYBACK[i]
+  print("(mock) bought back item " .. b.id)
+  table.remove(BUYBACK, i)
+  if MERCHANT and MERCHANT.open then MONEY = MONEY - b.price; putInBags(b.id, b.count) end
+  fire("MERCHANT_UPDATE")
+end
 function StaticPopup_Show(which, a, b, data) local p = { which = which, data = data }; POPUPS[#POPUPS+1] = p; print("(mock) dialog: " .. StaticPopupDialogs[which].text:format(a, b):gsub("\n", " ")); return p end
 function answer(accept) local p = table.remove(POPUPS); local d = StaticPopupDialogs[p.which]; if accept == "alt" then d.OnAlt(p, p.data) elseif accept then d.OnAccept(p, p.data) end end
-function UnitName() return CHAR.name end
+function UnitName(unit) if unit == "npc" and NPC then return NPC.name end return CHAR.name end
 function GetRealmName() return CHAR.realm end
 function UnitClass() return "Schamane", "SHAMAN", 7 end
 function UnitRace() return "Tauren", "Tauren", 6 end
 function UnitFactionGroup() return "Horde" end
 function UnitLevel() return 26 end
 function GetLocale() return "deDE" end
-function GetMoney() return 184523 end
+MONEY = 184523
+function GetMoney() return MONEY end
 function InCombatLockdown() return false end
 -- Secret values (Midnight-style): SECRET stands for one; issecretvalue() tells it, as the client's does.
 SECRET = newproxy()
@@ -213,11 +225,60 @@ C_Container = {
     local s = BAGS[bag] and BAGS[bag][slot]; if not s then return nil end
     return { itemID = s[1], stackCount = s[2], isBound = (s[1] == 5075), hyperlink = "|cffffffff|Hitem:" .. s[1] .. "|h[" .. ITEMS[s[1]][1] .. "]|h|r" }
   end,
+  UseContainerItem = function(bag, slot)
+    local s = BAGS[bag] and BAGS[bag][slot]
+    if not (s and MERCHANT.open) then return end
+    BAGS[bag][slot] = false
+    MONEY = MONEY + ITEMS[s[1]][9] * s[2]
+    sell(s[1], s[2], ITEMS[s[1]][9] * s[2])
+    fire("BAG_UPDATE_DELAYED")
+  end,
   GetContainerItemQuestInfo = function(bag, slot)
     local s = BAGS[bag] and BAGS[bag][slot]
     return { isQuestItem = s and s[1] == 5075 or false }
   end,
 }
+-- A merchant (openMerchant() opens its window, closeMerchant() closes it; NPC is the unit "npc" meanwhile): buying
+-- (BuyMerchantItem) puts the pieces in the bags and takes the money a moment later, when the server answers; a bag
+-- stack used while the window is open (C_Container.UseContainerItem) is sold at its sell price into the buyback list,
+-- and bought back (BuybackItem) into the bags; repairing (RepairAllItems) costs REPAIR, also a moment later.
+ITEMS[159] = {"Erfrischendes Quellwasser", 1, 5, 1, "Verbrauchbar", "Speis & Trank", 20, "", 1, 0, 5, 0, false}
+MERCHANT = { guid = "Creature-0-5250-1-17-3164-00004A1B2C", name = "Jark", open = false,
+  stock = { { id = 159, price = 25, stack = 5 }, { id = 3372, price = 40, stack = 1 } } }
+REPAIR = 1234
+function UnitGUID(unit) if unit == "npc" and NPC then return NPC.guid end end
+function putInBags(id, count)
+  for _, bag in ipairs({ 0, 1, 2, 3, 4 }) do
+    for slot, s in ipairs(BAGS[bag] or {}) do
+      if not s then BAGS[bag][slot] = { id, count }; fire("BAG_UPDATE_DELAYED"); return true end
+    end
+  end
+end
+function openMerchant() NPC, MERCHANT.open = MERCHANT, true; fire("MERCHANT_SHOW") end
+function closeMerchant() NPC, MERCHANT.open = nil, false; fire("MERCHANT_CLOSED") end
+function GetMerchantNumItems() return MERCHANT.open and #MERCHANT.stock or 0 end
+function GetMerchantItemID(i) local s = MERCHANT.open and MERCHANT.stock[i]; return s and s.id end
+function GetMerchantItemLink(i) local s = MERCHANT.open and MERCHANT.stock[i]; return s and ("|cffffffff|Hitem:" .. s.id .. "::::|h[" .. ITEMS[s.id][1] .. "]|h|r") end
+C_MerchantFrame = { GetItemInfo = function(i)
+  local s = MERCHANT.open and MERCHANT.stock[i]
+  if s then return { name = ITEMS[s.id][1], price = s.price, stackCount = s.stack, numAvailable = -1, isPurchasable = true, isUsable = true, hasExtendedCost = false } end
+end }
+function GetMerchantItemCostInfo(i) return 0 end
+function BuyMerchantItem(i, quantity)
+  local s = MERCHANT.open and MERCHANT.stock[i]
+  if not s then return end
+  local count = quantity or s.stack
+  local cost = math.floor(s.price * count / s.stack + 0.5)
+  if cost > MONEY then return end                              -- the client says "not enough money"
+  C_Timer.After(0.2, function() MONEY = MONEY - cost; putInBags(s.id, count); fire("PLAYER_MONEY") end)
+end
+function CanMerchantRepair() return MERCHANT.open end
+function GetRepairAllCost() return REPAIR, REPAIR > 0 end
+function RepairAllItems(guild)
+  local cost = REPAIR
+  if not MERCHANT.open or cost == 0 then return end
+  C_Timer.After(0.2, function() REPAIR = 0; if not guild then MONEY = MONEY - cost; fire("PLAYER_MONEY") end end)
+end
 C_Bank = { FetchPurchasedBankTabIDs = function() return { 5 } end }
 Enum = { TooltipDataType = { Item = 0 }, BankType = { Character = 0, Account = 2 }, GameRule = { PvPRuleset = 1, RPRuleset = 2, HardcoreRuleset = 3 } }
 C_GameRules = { IsGameRuleActive = function(rule) return rule == 1 end }      -- a PvP realm
