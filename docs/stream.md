@@ -78,10 +78,11 @@ for the format.
   has started again, and the helper reads the file from the beginning. At its own start, before it answers requests,
   it reads the whole file.
 - A record whose seq is not above the highest seq seen for its session is already known. It is neither journaled nor
-  applied again, also after a restart of the helper.
+  applied again, also after a restart of the helper. An event is also not journaled when the journal has one of the
+  same session and seq (it came from the snapshot first, see "Events from the snapshot").
 - **Journal**: `data/bagboard-journal-YYYY-MM.jsonl` (the month it was read). Each new record is one JSON line:
-  `{"read": epoch seconds, "session", "seq", "type", "char", "at", "data": the payload}`. Records of unknown types are
-  journaled too. It stays in the personal data folder: never published, never sent anywhere.
+  `{"read": epoch seconds, "session", "seq", "type", "char", "at", "data": the payload}`, and `"from": "snapshot"`
+  for an event taken from the saved file. Records of unknown types are journaled too. It stays in the personal data folder: never published, never sent anywhere.
 - **Store**: `data/bagboard-stream.json`: `{"version": 1, "sessions": {session: {"char", "seq": highest seen, "read":
   last read, "start", "addon", "build", "end": seq of the end record, "last": the end record's `last`, "gaps"}},
   "latest": {key: {"type", "addr", "at", "session", "seq", "value"}}, "journal": {"file", "size"}}`. A session
@@ -182,6 +183,23 @@ state comes from readings and facts alone; events are journaled for the agent an
   (readings and facts) is an event (`is_event()`). It is journaled like every record; nothing else happens to it, so
   a new event type needs no change in the helper. `/data` and `/mtime`'s `version` do not change with events.
 - `/bb` prints how many events the session recorded and how many it wrote, after the stream's line.
+
+### Events from the snapshot
+
+- **Addon**: `recordEvent()` also keeps every event in the saved data, `BagBoardDB.events = { { session, seq, type,
+  data } }` (`keepEvent()`), oldest first, the newest 2,000 (`EVENTS_KEPT`; the oldest dropped first), for the whole
+  account. `data` is the payload as recorded (`c`, `at`, the place and the event's fields), without `prev`. 2,000
+  zone events are about 300 KB of saved file.
+- **Helper**: whenever the saved file changed (`take_snapshot_events()`, from the watcher every two seconds and once
+  at start after the log), every event of that list the journal does not have is journaled, with `"from":
+  "snapshot"` and `read` the time the helper took it (`Stream.take_snapshot_events()`). Duplicates are recognised by
+  each record's own session and seq (`Stream.event_keys()`, every event of the journal, read once and kept up to
+  date), not by the session's highest seq, in both directions: the snapshot fills in exactly the events the log did
+  not bring (a session played with the helper stopped and the log emptied by a game start since, lines that never
+  reached the file), and the log reader does not journal again an event the snapshot brought first. The store's
+  sessions (highest seq, gaps) are not changed by the snapshot's events.
+- `/events` and `/now` serve them exactly like streamed ones: the line's `read` and `from` are left out.
+- `/data` and its `version` leave `BagBoardDB.events` out (`game_state()`); the board never needs them.
 
 ### GET /events
 
