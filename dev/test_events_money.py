@@ -136,6 +136,23 @@ class Unexplained(MoneyTest):
         self.assertEqual(self.money_events(), [dict(change=-5000, gold=START - 5000, window="trainer",
                                                     map=1411, x=43.6, y=68.7)])
 
+    def test_a_money_event_carries_the_place_where_the_gold_changed_not_where_it_was_recorded(self):
+        self.game.run("openTrainer()")
+        self.game.run("BuyTrainerService(1)")                       # 50s, here in the Valley of Trials
+        self.game.advance(1)
+        self.game.run("closeTrainer()")
+        self.game.go(**ORGRIMMAR_AH)                                # gone before the change is looked at
+        self.game.advance(30)
+        self.game.run("openTrainer()")
+        self.game.run("BuyTrainerService(2)")                       # 2s 50c, in Orgrimmar
+        self.game.advance(1)
+        self.game.run("closeTrainer()")
+        self.game.go(zone="Der Flammenschlund", subzone="", instance="party")
+        self.game.advance(30)
+        self.assertEqual(self.money_events(), [
+            dict(change=-5000, gold=START - 5000, window="trainer", map=1411, x=43.6, y=68.7),
+            dict(change=-250, gold=START - 5250, window="trainer", map=1454, x=53.8, y=65.1)])
+
     def test_a_trade_with_another_player_gives_money_with_the_window_trade_and_no_name(self):
         self.game.run('openTrade("Gromrak")')
         self.game.chat_message("CHAT_MSG_WHISPER", "Danke, Gromrak!", "Gromrak-Heathbloke")

@@ -339,6 +339,12 @@ local function playerPlace()
   if type(x) ~= "number" or type(y) ~= "number" then return nil end
   return map, round1(x), round1(y)
 end
+-- The same for an event recorded later than it happened (recordEvent()'s fields): map false where there is no place,
+-- so that the place of the moment it is recorded is not put in instead.
+local function placeNow()
+  local map, x, y = playerPlace()
+  return map or false, x, y
+end
 
 -- The saved data keeps the newest EVENTS_KEPT events, oldest first, each with its session and seq
 -- (BagBoardDB.events = { { session, seq, type, data = the payload without prev } }), so that a session played while
@@ -355,14 +361,18 @@ end
 -- Records an event: something that happened, written once and never replaced (docs/stream.md, "Events"). kind is
 -- its record type, fields its own data (plain values; IDs for items, quests, recipes, currencies; names for NPCs,
 -- objects, zones; never another player's name). Adds the character (c), the time (at) and, where the game gives one,
--- the place (map, x, y), unless fields set them. It takes a seq like a reading and rides along with the next batch
+-- the place (map, x, y), unless fields set them (map false: no place, placeNow()). It takes a seq like a reading and rides along with the next batch
 -- written anyway; alone, it goes out EVENT_WAIT seconds later, and at logout with everything else. Returns its seq.
 local function recordEvent(kind, fields)
   if not (DB and DB.session and charKey) then return nil end
   local payload = {}
   for k, v in pairs(fields or {}) do payload[k] = v end
   payload.c, payload.at = payload.c or charKey, payload.at or time()
-  if payload.map == nil then payload.map, payload.x, payload.y = playerPlace() end
+  if payload.map == nil then
+    payload.map, payload.x, payload.y = playerPlace()
+  elseif payload.map == false then
+    payload.map, payload.x, payload.y = nil, nil, nil
+  end
   local seq = nextSeq()
   local now = GetTime and GetTime() or 0
   stream.pending[#stream.pending + 1] = { kind = kind, session = DB.session, seq = seq, payload = payload,
@@ -480,7 +490,7 @@ local function onTakeTaxiNode(slot)
   if not (DB and DB.session and charKey) or (flight and flight.recorded) then return end
   stopWatching()
   local to = plain(try(TaxiNodeName, slot))
-  local map, x, y = playerPlace()
+  local map, x, y = placeNow()
   flight = { from = currentTaxiNode(), to = type(to) == "string" and to ~= "INVALID" and to or nil,
              cost = tonumber(plain(try(TaxiNodeCost, slot))), at = time(), started = GetTime(), map = map, x = x, y = y }
   startWatching()
@@ -653,7 +663,7 @@ local lootOpen
 local function readLoot(fromItem)
   local n = plain(try(GetNumLootItems)) or 0
   if not lootOpen then
-    local map, x, y = playerPlace()
+    local map, x, y = placeNow()
     lootOpen = { at = time(), map = map, x = x, y = y, slots = {}, sources = {} }
   end
   if fromItem then lootOpen.fromItem = true end
@@ -3461,8 +3471,8 @@ local function windowNow()
 end
 
 -- last: the gold last seen; windows' sums: per window, the changes of gold less the events' money since the last
--- look ({ diff, at and gold: the time and the gold after its last change }); due: when to look; waiting: a look is
--- scheduled.
+-- look ({ diff, at, gold and place: the time, the gold after and where the character was at its last change }); due:
+-- when to look; waiting: a look is scheduled.
 local m = { sums = {} }
 local function sumFor(window)
   window = window or "unknown"
@@ -3502,7 +3512,9 @@ look = function(now)
   for _, x in ipairs(left) do
     -- The gold after is the one seen after that change: at logout the client may already answer 0.
     if not x.gone then
-      recordEvent("money", { change = x.sum.diff, gold = x.sum.gold or m.last, window = x.window, at = x.sum.at })
+      local p = x.sum.place or {}
+      recordEvent("money", { change = x.sum.diff, gold = x.sum.gold or m.last, window = x.window, at = x.sum.at,
+        map = p[1], x = p[2], y = p[3] })
     end
   end
 end
@@ -3516,6 +3528,7 @@ local function onMoney()
   if change == 0 then return end
   local sum = sumFor(windowNow())
   sum.diff, sum.at, sum.gold = sum.diff + change, time(), gold
+  sum.place = { placeNow() }
   arm()
 end
 stream.onEvent = function(kind, payload)
