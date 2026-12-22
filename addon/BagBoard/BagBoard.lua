@@ -93,6 +93,7 @@ local URGENT_WAIT = 1            -- an urgent record waits this long for others 
 local UNIT_WAIT = 30             -- a unit goes out within this many seconds of its reading
 local PAD_GAP = 2                -- seconds between two paddings at least
 local EVENT_WAIT = 300           -- an event that nothing else carries goes out this many seconds after it happened
+local EVENTS_KEPT = 2000         -- the newest events kept in the saved data (BagBoardDB.events), for the snapshot
 local PART_BYTES = 1600          -- payload bytes per line at most (lines of 2,000 bytes arrived whole, Dec 2026)
 -- pending: records not written yet ({kind, session, seq, payload}); units: the pending record of each unit kind, which
 -- a later reading of that unit replaces; sent: records written; lastSeq: the seq of the last record written (each
@@ -339,6 +340,18 @@ local function playerPlace()
   return map, round1(x), round1(y)
 end
 
+-- The saved data keeps the newest EVENTS_KEPT events, oldest first, each with its session and seq
+-- (BagBoardDB.events = { { session, seq, type, data = the payload without prev } }), so that a session played while
+-- the helper was not running, or lines the helper never read, still reach the journal through the snapshot.
+local function keepEvent(kind, seq, payload)
+  DB.events = type(DB.events) == "table" and DB.events or {}
+  local data = {}
+  for k, v in pairs(payload) do data[k] = v end
+  local list = DB.events
+  list[#list + 1] = { session = DB.session, seq = seq, type = kind, data = data }
+  while #list > EVENTS_KEPT do table.remove(list, 1) end
+end
+
 -- Records an event: something that happened, written once and never replaced (docs/stream.md, "Events"). kind is
 -- its record type, fields its own data (plain values; IDs for items, quests, recipes, currencies; names for NPCs,
 -- objects, zones; never another player's name). Adds the character (c), the time (at) and, where the game gives one,
@@ -354,6 +367,7 @@ local function recordEvent(kind, fields)
   local now = GetTime and GetTime() or 0
   stream.pending[#stream.pending + 1] = { kind = kind, session = DB.session, seq = seq, payload = payload,
     event = true, due = now + EVENT_WAIT }
+  keepEvent(kind, seq, payload)
   stream.events = stream.events + 1
   schedule(EVENT_WAIT)
   return seq
