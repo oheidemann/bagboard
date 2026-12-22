@@ -362,17 +362,194 @@ end
 -- A zone or subzone change (also at every login and loading screen, where the session's first one says where it
 -- starts): a zone event with zone, subzone, instance and the place. None on a flight, none when nothing changed.
 local lastZone
-local function noteZone()
-  if try(UnitOnTaxi, "player") then return end
+-- Where the player is by name: { zone, subzone ("" for none), instance } and a key that tells two apart; nil
+-- without a zone name.
+local function zoneFields()
   local zone = plain(try(GetRealZoneText)) or plain(try(GetZoneText))
   local subzone = plain(try(GetSubZoneText))
-  if type(zone) ~= "string" or zone == "" then return end
+  if type(zone) ~= "string" or zone == "" then return nil end
   subzone = type(subzone) == "string" and subzone or ""
   local inInstance = try(IsInInstance) and true or false
-  local key = zone .. "\0" .. subzone .. (inInstance and "\0i" or "")
-  if key == lastZone then return end
+  return { zone = zone, subzone = subzone, instance = inInstance }, zone .. "\0" .. subzone .. (inInstance and "\0i" or "")
+end
+local function noteZone()
+  if try(UnitOnTaxi, "player") then return end
+  local fields, key = zoneFields()
+  if not fields or key == lastZone then return end
   lastZone = key
-  recordEvent("zone", { zone = zone, subzone = subzone, instance = inInstance })
+  recordEvent("zone", fields)
+end
+
+-- Flights (docs/stream.md, "Events"): flight at take-off, land at the landing. Taking a taxi node (a hook on
+-- TakeTaxiNode, while the taxi map still answers) notes where from, where to and the cost; the flight is recorded
+-- once UnitOnTaxi says the character is in the air (within FLIGHT_START seconds, else it never took off). While a
+-- flight is on, the addon asks once a second whether the character is still on a taxi; the landing is when it is
+-- not, wherever that is. PLAYER_CONTROL_GAINED is registered too, and land names which signal noticed it first
+-- (signal: "taxi", "control"), to learn whether this client has it. The flight is kept in DB.flights[character]
+-- until it lands, so that a new session (/reload in the air) keeps watching; one that finds it landed at login
+-- (logged out in the air, a crash) records the landing there (signal "login", no duration).
+local FLIGHT_START = 10          -- seconds after taking a taxi node within which the taxi must be on
+local CONTROL_SLACK = 2          -- a control event this many seconds before the taxi check saw the landing counts
+local flight                     -- the flight being watched: { from, to, cost, at, map, x, y, recorded, session, ticker, ... }
+
+local function savedFlights()
+  DB.flights = type(DB.flights) == "table" and DB.flights or {}
+  return DB.flights
+end
+
+-- The taxi map's slot whose node is the one the character stands at.
+local function currentTaxiNode()
+  for i = 1, tonumber(plain(try(NumTaxiNodes))) or 0 do
+    if plain(try(TaxiNodeGetType, i)) == "CURRENT" then return plain(try(TaxiNodeName, i)) end
+  end
+end
+
+-- Whether the character came down at the destination: the node's name ("Camp Mojache, Feralas") starts with the
+-- subzone or the zone it is in now, and no early landing was asked for.
+local function atDestination(to)
+  if type(to) ~= "string" or flight.early then return false end
+  local place = to:match("^([^,]+)") or to
+  local fields = zoneFields()
+  return fields ~= nil and (place == fields.subzone or place == fields.zone)
+end
+
+local function stopWatching()
+  if flight and flight.ticker then pcall(flight.ticker.Cancel, flight.ticker) end
+  flight = nil
+  if DB and charKey then savedFlights()[charKey] = nil end
+end
+
+local function landed(signal)
+  local f = flight
+  local fields, key = zoneFields()
+  fields = fields or {}
+  if key then lastZone = key end           -- the landing says where the character is; no zone event for it again
+  fields.to = f.to
+  if f.to then fields.arrived = atDestination(f.to) end
+  if signal == "taxi" and f.controlAt and (GetTime() - f.controlAt) <= CONTROL_SLACK then signal = "control" end
+  if signal ~= "login" and type(f.at) == "number" then fields.took = time() - f.at end
+  fields.signal = signal
+  if f.session and f.session ~= DB.session then fields.resumed = true end
+  stopWatching()
+  recordEvent("land", fields)
+end
+
+local function recordFlight()
+  local f = flight
+  f.recorded, f.session = true, DB.session
+  recordEvent("flight", { from = f.from, to = f.to, cost = f.cost, at = f.at, map = f.map, x = f.x, y = f.y })
+  savedFlights()[charKey] = { from = f.from, to = f.to, cost = f.cost, at = f.at, session = f.session }
+end
+
+-- Once a second while a flight is on (and right after taking the node).
+local function watchFlight()
+  local f = flight
+  if not f then return end
+  if try(UnitOnTaxi, "player") then
+    if not f.recorded then recordFlight() end
+  elseif f.recorded then
+    landed("taxi")
+  elseif GetTime() - f.started >= FLIGHT_START then
+    stopWatching()                           -- never took off
+  end
+end
+
+local function startWatching()
+  if flight.ticker or not (C_Timer and C_Timer.NewTicker) then return end
+  flight.ticker = C_Timer.NewTicker(1, function() pcall(watchFlight) end)
+end
+
+local function onTakeTaxiNode(slot)
+  if not (DB and DB.session and charKey) or (flight and flight.recorded) then return end
+  stopWatching()
+  local to = plain(try(TaxiNodeName, slot))
+  local map, x, y = playerPlace()
+  flight = { from = currentTaxiNode(), to = type(to) == "string" and to ~= "INVALID" and to or nil,
+             cost = tonumber(plain(try(TaxiNodeCost, slot))), at = time(), started = GetTime(), map = map, x = x, y = y }
+  startWatching()
+  watchFlight()
+end
+if hooksecurefunc and TakeTaxiNode then
+  pcall(hooksecurefunc, "TakeTaxiNode", function(slot) pcall(onTakeTaxiNode, slot) end)
+end
+if hooksecurefunc and TaxiRequestEarlyLanding then
+  pcall(hooksecurefunc, "TaxiRequestEarlyLanding", function() if flight then flight.early = true end end)
+end
+
+-- At every login and loading screen: a flight of an earlier session (a /reload in the air) is watched on; one that
+-- has landed meanwhile is recorded as landed here.
+local function resumeFlight()
+  if flight or not (DB and charKey) then return end
+  local saved = savedFlights()[charKey]
+  if try(UnitOnTaxi, "player") then
+    saved = type(saved) == "table" and saved or {}
+    flight = { from = saved.from, to = saved.to, cost = saved.cost, at = saved.at, session = saved.session or "",
+               recorded = true, started = GetTime() }
+    startWatching()
+  elseif type(saved) == "table" then
+    flight = { to = saved.to, at = saved.at, session = saved.session, recorded = true }
+    landed("login")
+  end
+end
+
+local function onControlGained()
+  if not (flight and flight.recorded) then return end
+  if try(UnitOnTaxi, "player") then flight.controlAt = GetTime() else landed("control") end
+end
+
+-- The hearthstone bound to an inn: bind with the inn's name (GetBindLocation, a moment later, once it has changed).
+local function noteBind()
+  local inn = plain(try(GetBindLocation))
+  if type(inn) == "string" and inn ~= "" then recordEvent("bind", { inn = inn }) end
+end
+
+-- Death: death where it happened (zone, subzone, instance, the place) with the corpse ({map, x, y}, from
+-- C_DeathInfo.GetCorpseMapPosition on the player's map or the maps above it; none in an instance). alive once the
+-- character lives again, where: released (back in the body after a release, PLAYER_UNGHOST) or not (resurrected
+-- where it died, PLAYER_ALIVE while not a ghost; PLAYER_ALIVE also comes at the release, as a ghost). A character
+-- that logs in dead or a ghost records no death, only its alive later.
+local deadState                  -- nil: alive; "dead": a body on the ground; "ghost": released
+local function corpsePlace()
+  if try(IsInInstance) or not (C_DeathInfo and C_Map) then return nil end
+  local map = plain(try(C_Map.GetBestMapForUnit, "player"))
+  for _ = 1, 5 do
+    if type(map) ~= "number" then return nil end
+    local pos = try(C_DeathInfo.GetCorpseMapPosition, map)
+    if type(pos) == "table" then
+      local x, y = try(pos.GetXY, pos)
+      x, y = plain(x), plain(y)
+      if type(x) == "number" and type(y) == "number" and (x > 0 or y > 0) then
+        return { map = map, x = round1(x), y = round1(y) }
+      end
+    end
+    local info = try(C_Map.GetMapInfo, map)
+    map = type(info) == "table" and plain(info.parentMapID) or nil
+  end
+end
+
+local function noteDeath()
+  if deadState then return end
+  deadState = "dead"
+  local fields = zoneFields() or {}
+  fields.corpse = corpsePlace()
+  recordEvent("death", fields)
+end
+
+local function noteAlive(unghost)
+  if not unghost and try(UnitIsGhost, "player") then
+    if deadState then deadState = "ghost" end
+    return
+  end
+  if not deadState then return end
+  local fields = zoneFields() or {}
+  fields.released = deadState == "ghost"
+  deadState = nil
+  recordEvent("alive", fields)
+end
+
+local function deadAtLogin()
+  if deadState then return end
+  if try(UnitIsGhost, "player") then deadState = "ghost" elseif try(UnitIsDead, "player") then deadState = "dead" end
 end
 
 -- A reading of a unit (UNITS) of this character, at the end of reading it: stamps it in C.stamps[kind] and queues
@@ -2113,7 +2290,12 @@ function handlers.PLAYER_LOGOUT()
   endSession()
 end
 
-function handlers.PLAYER_ENTERING_WORLD() pcall(noteZone) end
+function handlers.PLAYER_ENTERING_WORLD() pcall(noteZone); pcall(resumeFlight); pcall(deadAtLogin) end
+function handlers.PLAYER_CONTROL_GAINED() pcall(onControlGained) end
+function handlers.HEARTHSTONE_BOUND() C_Timer.After(0.5, function() pcall(noteBind) end) end
+function handlers.PLAYER_DEAD() pcall(noteDeath) end
+function handlers.PLAYER_ALIVE() pcall(noteAlive, false) end
+function handlers.PLAYER_UNGHOST() pcall(noteAlive, true) end
 function handlers.ZONE_CHANGED() pcall(noteZone) end
 function handlers.ZONE_CHANGED_INDOORS() pcall(noteZone) end
 function handlers.ZONE_CHANGED_NEW_AREA() pcall(noteZone) end
