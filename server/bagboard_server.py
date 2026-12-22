@@ -26,6 +26,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1879,6 +1880,11 @@ class Stream:
                     pass
                 raise
 
+    def sessions(self):
+        """A copy of the sessions the store keeps: {session: {char, seq, read, at, start, end, ...}}."""
+        with self.state_lock:
+            return json.loads(json.dumps(self.store["sessions"]))
+
     def latest(self):
         """(generation, {key: entry}): the newest observation per unit and fact; entries are never changed in place."""
         with self.state_lock:
@@ -1981,7 +1987,9 @@ class Stream:
         after it, because the snapshot holds every unit and fact as of then."""
         with self.state_lock:
             sessions = json.loads(json.dumps(self.store["sessions"]))
-        last = max(sessions.items(), key=lambda kv: kv[1].get("read", 0), default=None)
+        # The last record: read last, and of those read in the same look the one the addon read last.
+        last = max(sessions.items(), key=lambda kv: (kv[1].get("read", 0), stamp_order(dict(kv[1], session=kv[0]))),
+                   default=None)
         ends = {"session": snapshot.get("session"), "seq": snapshot.get("seq")} if isinstance(snapshot, dict) else None
         gaps = []
         for name, session in sessions.items():
@@ -2597,6 +2605,211 @@ class Market:
 
 RECIPES = None
 MARKET = None
+# Events (docs/stream.md, "Events"): every record type that is neither session control, an edit, nor a reading or
+# fact of KINDS. They are journaled like every record, never merged into the state (ADR 0001), and served to the
+# agent from the journal (GET /events, /now). A new event type needs nothing here.
+NOT_EVENTS = ("start", "end", "edit")
+JOURNAL_TYPE = re.compile(rb'^\{"read": [^,]*, "session": "[^"]*", "seq": \d+, "type": "([a-z][a-z0-9_]*)"')
+JOURNAL_FILES = re.compile(r"^bagboard-journal-\d{4}-\d{2}\.jsonl$")
+PAYLOAD_STAMP = ("c", "at", "prev")     # in every payload; served beside the event's data, not in it
+
+
+def is_event(kind):
+    return isinstance(kind, str) and kind not in NOT_EVENTS and kind not in KINDS
+
+
+def served_event(entry):
+    """An event as /events serves it: the journal line without the time it was read, its data without what the
+    line names already (character, time) and the writer's prev."""
+    event = {k: v for k, v in entry.items() if k != "read"}
+    data = entry.get("data")
+    event["data"] = {k: v for k, v in data.items() if k not in PAYLOAD_STAMP} if isinstance(data, dict) else {}
+    return event
+
+
+class Events:
+    """The events of the journal, every month of it, oldest first (by stamp: at, session, seq). Each file is read
+    once and then on from where it stopped; a file that shrank or was replaced (rewritten) is read again whole.
+    Readings, facts and session control records are skipped without being parsed where the line shows its type."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.files = {}         # name -> {"inode", "pos": the length read up to, "events": [served event]}
+
+    def read_file(self, name, held):
+        path = os.path.join(DATA, name)
+        try:
+            with open(path, "rb") as f:
+                info = os.fstat(f.fileno())
+                if held and (held["inode"] != info.st_ino or info.st_size < held["pos"]):
+                    held = None             # rewritten: from the beginning
+                held = held or {"inode": info.st_ino, "pos": 0, "events": []}
+                f.seek(held["pos"])
+                data = f.read()
+        except OSError:
+            return None
+        end = data.rfind(b"\n")
+        if end < 0:
+            return held
+        for line in data[:end].split(b"\n"):
+            m = JOURNAL_TYPE.match(line)
+            if m and not is_event(m.group(1).decode("ascii")):
+                continue
+            try:
+                entry = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and is_event(entry.get("type")):
+                held["events"].append(served_event(entry))
+        held["pos"] += end + 1
+        return held
+
+    def all(self):
+        """Every journaled event, oldest first."""
+        with self.lock:
+            try:
+                names = sorted(n for n in os.listdir(DATA) if JOURNAL_FILES.match(n))
+            except OSError:
+                names = []
+            self.files = {n: h for n in names for h in [self.read_file(n, self.files.get(n))] if h}
+            found = [e for n in names if n in self.files for e in self.files[n]["events"]]
+        found.sort(key=stamp_order)
+        return found
+
+
+EVENTS = Events()
+
+
+EVENT_TYPE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+def event_filters(query):
+    """The filters of GET /events from its query: {char, session, types, since, until, limit}, each None when not
+    given. Raises ValueError for a value it cannot read."""
+    params = urllib.parse.parse_qs(query, keep_blank_values=True)
+    one = lambda name: params[name][-1] if name in params else None
+    found = {"char": one("char"), "session": one("session"), "types": None, "since": None, "until": None,
+             "limit": None}
+    if one("type") is not None:
+        found["types"] = {t for t in one("type").split(",") if t}
+        if not all(EVENT_TYPE.match(t) for t in found["types"]):
+            raise ValueError("type")
+    for name in ("since", "until"):
+        if one(name) is not None:
+            value = float(one(name))
+            if not math.isfinite(value):
+                raise ValueError(name)
+            found[name] = value
+    if one("limit") is not None:
+        found["limit"] = int(one("limit"))
+        if found["limit"] < 0:
+            raise ValueError("limit")
+    return found
+
+
+def select_events(events, char=None, session=None, types=None, since=None, until=None, limit=None):
+    """The events (oldest first) of a character, a session and of the types (a set), at or after since and at or
+    before until (epoch seconds, the event's at); with limit only the newest that many."""
+    def keep(e):
+        at = e.get("at") if is_number(e.get("at")) else 0
+        return ((char is None or e.get("char") == char) and (session is None or e.get("session") == session)
+                and (types is None or e.get("type") in types) and (since is None or at >= since)
+                and (until is None or at <= until))
+    found = [e for e in events if keep(e)]
+    return found[len(found) - limit:] if limit is not None else found
+
+
+def query_events(query):
+    """GET /events: {"events": [...]}, oldest first, filtered by char, session, type (several, comma-separated),
+    since, until (epoch seconds) and limit (the newest N). Raises ValueError for a filter it cannot read."""
+    return {"events": select_events(EVENTS.all(), **event_filters(query))}
+
+
+class NowContext:
+    """What the parts of GET /now (NOW_PARTS) work from: char, the character's key; events, its events, oldest
+    first; db, the merged game data (BagBoardDB as parse_saved() reads it, or None); sessions, the store's sessions
+    of the character."""
+
+    def __init__(self, char, events, db, sessions):
+        self.char, self.events, self.db, self.sessions = char, events, db, sessions
+
+    def newest(self, has):
+        """The newest of the character's events for which has(data) is true, or None."""
+        return next((e for e in reversed(self.events) if has(e["data"])), None)
+
+    def char_table(self):
+        chars = self.db.get("chars") if isinstance(self.db, dict) else None
+        char = chars.get(self.char) if isinstance(chars, dict) else None
+        return char if isinstance(char, dict) else None
+
+
+def now_session(ctx):
+    """live: the character's newest session has not ended (as far as the stream knows; after a crash it stays
+    open until the next session); session: that session; last: when its last record was read and its at."""
+    if not ctx.sessions:
+        return {"live": False, "session": None, "last": None}
+    name, session = max(ctx.sessions.items(), key=lambda kv: stamp_order({"at": 0, "session": kv[0]}))
+    return {"live": session.get("end") is None, "session": name,
+            "last": {"at": session.get("at"), "read": session.get("read")}}
+
+
+def now_place(ctx):
+    """place: the newest event naming the zone (zone, subzone, instance, and its map and position if it has one);
+    position: the newest event with a position (map, x, y). Each with its at and the event type it came from."""
+    def take(event, fields):
+        if not event:
+            return None
+        found = {f: event["data"].get(f) for f in fields}
+        found.update(at=event.get("at"), event=event.get("type"))
+        return found
+    return {"place": take(ctx.newest(lambda d: "zone" in d), ("zone", "subzone", "instance", "map", "x", "y")),
+            "position": take(ctx.newest(lambda d: "map" in d), ("map", "x", "y"))}
+
+
+def now_flight(ctx):
+    """flight: none yet (the flight events come with their own part)."""
+    return {"flight": None}
+
+
+def now_character(ctx):
+    """gold (copper) and level from the character's newest reading, with its at."""
+    char = ctx.char_table()
+    if not char:
+        return {"gold": None, "level": None}
+    stamp = KINDS["char"].snapshot_stamp(ctx.db, [ctx.char]) or {}
+    at = stamp.get("at")
+    value = lambda field: char.get(field) if is_number(char.get(field)) else None
+    return {"gold": {"copper": value("money"), "at": at}, "level": {"value": value("level"), "at": at}}
+
+
+def now_events(ctx):
+    """events: the character's last NOW_EVENTS events, oldest first."""
+    return {"events": ctx.events[-NOW_EVENTS:]}
+
+
+# GET /now is put together from these parts, each a function of a NowContext giving some of its fields. A new
+# field (a flight, the gold's causes) is a part of its own, or a change of one; the endpoint stays as it is.
+NOW_PARTS = [now_session, now_place, now_flight, now_character, now_events]
+NOW_EVENTS = 20
+
+
+def query_now(query):
+    """GET /now?char=: where a character is and what it has, live or as last known (NOW_PARTS); by default the
+    character of the last record the stream brought. None for a character the helper knows nothing of."""
+    char = (urllib.parse.parse_qs(query).get("char") or [None])[-1]
+    db = game_state().db
+    if char is None:
+        char = (STREAM.state() if STREAM else {}).get("char") or (db.get("lastChar") if isinstance(db, dict) else None)
+    sessions = {k: v for k, v in (STREAM.sessions() if STREAM else {}).items() if v.get("char") == char}
+    ctx = NowContext(char, select_events(EVENTS.all(), char=char), db, sessions)
+    if not (ctx.events or ctx.sessions or ctx.char_table()):
+        return None
+    answer = {"char": char}
+    for part in NOW_PARTS:
+        answer.update(part(ctx))
+    return answer
+
+
 STREAM = None
 
 
@@ -2653,6 +2866,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, json.dumps(REASONS, ensure_ascii=False))
         elif path == "/data":
             self.send(200, game_state().body)
+        elif path == "/events":
+            try:
+                answer = query_events(self.path.partition("?")[2])
+            except ValueError as error:
+                self.send(400, json.dumps({"error": "bad filter: %s" % error}))
+                return
+            self.send(200, json.dumps(answer, ensure_ascii=False))
+        elif path == "/now":
+            answer = query_now(self.path.partition("?")[2])
+            if answer is None:
+                self.send(404, '{"error":"no such character"}')
+                return
+            self.send(200, json.dumps(answer, ensure_ascii=False))
         elif path == "/uses":
             query = self.path.partition("?")[2]
             raw = next((part[4:] for part in query.split("&") if part.startswith("ids=")), "")

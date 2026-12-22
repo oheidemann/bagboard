@@ -84,7 +84,8 @@ for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "P
   "MERCHANT_SHOW", "MERCHANT_UPDATE", "MERCHANT_CLOSED", "AUCTION_HOUSE_CLOSED", "QUEST_PROGRESS", "QUEST_COMPLETE",
   "QUEST_LOG_UPDATE", "SKILL_LINES_CHANGED", "TRADE_SKILL_SHOW", "TRADE_SKILL_LIST_UPDATE", "NEW_RECIPE_LEARNED",
   "GET_ITEM_INFO_RECEIVED", "PLAYER_MONEY", "PLAYER_LEVEL_UP", "PLAYER_EQUIPMENT_CHANGED", "PLAYER_TALENT_UPDATE",
-  "CHARACTER_POINTS_CHANGED", "TRAIT_CONFIG_UPDATED", "ACTIVE_TALENT_GROUP_CHANGED" }) do KNOWN_EVENTS[e] = 1 end
+  "CHARACTER_POINTS_CHANGED", "TRAIT_CONFIG_UPDATED", "ACTIVE_TALENT_GROUP_CHANGED",
+  "ZONE_CHANGED", "ZONE_CHANGED_INDOORS", "ZONE_CHANGED_NEW_AREA" }) do KNOWN_EVENTS[e] = 1 end
 CHAR = { name = "Olpheer", realm = "Heathbloke" }
 META = {}
 C_AddOns = { GetAddOnMetadata = function(addon, field) if addon == "BagBoard" then return META[field] end end }
@@ -150,6 +151,27 @@ function UnitLevel() return 26 end
 function GetLocale() return "deDE" end
 function GetMoney() return 184523 end
 function InCombatLockdown() return false end
+-- Secret values (Midnight-style): SECRET stands for one; issecretvalue() tells it, as the client's does.
+SECRET = newproxy()
+function issecretvalue(v) return v == SECRET end
+
+-- Where the character is: PLACE (Game.go() changes it). x and y as the client gives them, 0 to 1; instance: the
+-- instance type ("party", "raid", ...) or false; taxi: on a flight; secret: map and position are secret values.
+PLACE = { map = 1411, zone = "Durotar", subzone = "Tal der Prüfungen", x = 0.4361, y = 0.6872, instance = false,
+          taxi = false, secret = false }
+C_Map = {
+  GetBestMapForUnit = function(unit) if unit == "player" then return PLACE.secret and SECRET or PLACE.map end end,
+  GetPlayerMapPosition = function(map, unit)
+    if unit ~= "player" or PLACE.instance or map ~= (PLACE.secret and SECRET or PLACE.map) then return nil end
+    return { GetXY = function() if PLACE.secret then return SECRET, SECRET end return PLACE.x, PLACE.y end }
+  end,
+}
+function GetZoneText() return PLACE.zone end
+function GetRealZoneText() return PLACE.zone end
+function GetSubZoneText() return PLACE.subzone end
+function GetMinimapZoneText() return PLACE.subzone ~= "" and PLACE.subzone or PLACE.zone end
+function IsInInstance() if PLACE.instance then return true, PLACE.instance end return false, "none" end
+function UnitOnTaxi(unit) return unit == "player" and PLACE.taxi or false end
 function ReloadUI() print("RELOAD") end
 NUM_BAG_SLOTS = 4
 
@@ -466,6 +488,15 @@ class Game:
     def slash(self, text):
         """/bb <text>"""
         self._live().globals().SlashCmdList["BAGBOARD"](text)
+
+    def go(self, event="ZONE_CHANGED_NEW_AREA", **place):
+        """The character moves: sets fields of PLACE (zone, subzone, map, x, y from 0 to 1, instance (its type or
+        False), taxi, secret), then fires event (None: no event)."""
+        world = self._live().globals().PLACE
+        for key, value in place.items():
+            world[key] = value
+        if event:
+            self.fire(event)
 
     def advance(self, seconds):
         """The clock moves on by seconds; every timer that comes due meanwhile runs, in order."""

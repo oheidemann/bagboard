@@ -258,7 +258,7 @@ class Payload(StreamTest):
         game.slash("keep " + BALG)
         game.advance(2)
         helper.wait_for(lambda: helper.get("/notes")["chars"].get(key, {}).get("4865"))
-        self.assertEqual([r["char"] for r in self.journal()], [key, key])
+        self.assertEqual([r["char"] for r in self.journal()], [key, key, key])     # start, the login's zone, edit
 
 
 if __name__ == "__main__":

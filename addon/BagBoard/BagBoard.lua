@@ -92,13 +92,14 @@ local PAD_LINES = 25
 local URGENT_WAIT = 1            -- an urgent record waits this long for others to join its batch
 local UNIT_WAIT = 30             -- a unit goes out within this many seconds of its reading
 local PAD_GAP = 2                -- seconds between two paddings at least
+local EVENT_WAIT = 300           -- an event that nothing else carries goes out this many seconds after it happened
 local PART_BYTES = 1600          -- payload bytes per line at most (lines of 2,000 bytes arrived whole, Dec 2026)
 -- pending: records not written yet ({kind, session, seq, payload}); units: the pending record of each unit kind, which
 -- a later reading of that unit replaces; sent: records written; lastSeq: the seq of the last record written (each
 -- record names it as prev, so that the helper can tell a lost line from a seq that was never written); written: per
 -- unit kind, the content of the last one written in this session (unitContent()); lastPad, flushAt (GetTime),
--- lastWrite (time()).
-local stream = { pending = {}, units = {}, written = {}, sent = 0 }
+-- lastWrite (time()); events, eventsSent: the events this session recorded and wrote.
+local stream = { pending = {}, units = {}, written = {}, sent = 0, events = 0, eventsSent = 0 }
 
 -- The units: the fields of this character's table (BagBoardDB.chars[character]) that one reading sets, sent and
 -- merged whole (docs/stream.md). A reading stamps the unit with {at, session, seq}, kept in C.stamps[kind] for the
@@ -222,6 +223,7 @@ local function writeRecords(records, now)
   for _, r in ipairs(records) do
     r.payload.prev = stream.lastSeq or 0
     stream.lastSeq = r.seq
+    if r.event then stream.eventsSent = stream.eventsSent + 1 end
     for _, line in ipairs(recordLines(r)) do pcall(C_Log.LogMessage, line) end
   end
   for _ = 1, PAD_LINES do pcall(C_Log.LogMessage, PAD_LINE) end
@@ -243,7 +245,19 @@ local function flush(force)
     return
   end
   local records = takePending()
-  if #records == 0 and not force then return end
+  if not force then
+    -- Events ride along: alone, they wait until the first of them is due (EVENT_WAIT), with no padding of their own.
+    local carrier, due = false, nil
+    for _, r in ipairs(records) do
+      if not r.due or r.due <= now then carrier = true; break end
+      due = math.min(due or r.due, r.due)
+    end
+    if not carrier then
+      for _, r in ipairs(records) do stream.pending[#stream.pending + 1] = r end
+      if due then schedule(due - now) end
+      return
+    end
+  end
   writeRecords(records, now)
 end
 
@@ -310,6 +324,57 @@ local function emitFacts(kind, base, rows)
   return sent
 end
 
+-- Where the player is: the map ID and x, y in percent (one decimal); nil inside an instance, or where the game
+-- gives no position or a secret one.
+local function round1(v) return math.floor(v * 1000 + 0.5) / 10 end
+local function playerPlace()
+  if try(IsInInstance) then return nil end
+  local map = plain(C_Map and try(C_Map.GetBestMapForUnit, "player"))
+  if type(map) ~= "number" then return nil end
+  local pos = try(C_Map.GetPlayerMapPosition, map, "player")
+  if type(pos) ~= "table" then return nil end
+  local x, y = try(pos.GetXY, pos)
+  x, y = plain(x), plain(y)
+  if type(x) ~= "number" or type(y) ~= "number" then return nil end
+  return map, round1(x), round1(y)
+end
+
+-- Records an event: something that happened, written once and never replaced (docs/stream.md, "Events"). kind is
+-- its record type, fields its own data (plain values; IDs for items, quests, recipes, currencies; names for NPCs,
+-- objects, zones; never another player's name). Adds the character (c), the time (at) and, where the game gives one,
+-- the place (map, x, y), unless fields set them. It takes a seq like a reading and rides along with the next batch
+-- written anyway; alone, it goes out EVENT_WAIT seconds later, and at logout with everything else. Returns its seq.
+local function recordEvent(kind, fields)
+  if not (DB and DB.session and charKey) then return nil end
+  local payload = {}
+  for k, v in pairs(fields or {}) do payload[k] = v end
+  payload.c, payload.at = payload.c or charKey, payload.at or time()
+  if payload.map == nil then payload.map, payload.x, payload.y = playerPlace() end
+  local seq = nextSeq()
+  local now = GetTime and GetTime() or 0
+  stream.pending[#stream.pending + 1] = { kind = kind, session = DB.session, seq = seq, payload = payload,
+    event = true, due = now + EVENT_WAIT }
+  stream.events = stream.events + 1
+  schedule(EVENT_WAIT)
+  return seq
+end
+
+-- A zone or subzone change (also at every login and loading screen, where the session's first one says where it
+-- starts): a zone event with zone, subzone, instance and the place. None on a flight, none when nothing changed.
+local lastZone
+local function noteZone()
+  if try(UnitOnTaxi, "player") then return end
+  local zone = plain(try(GetRealZoneText)) or plain(try(GetZoneText))
+  local subzone = plain(try(GetSubZoneText))
+  if type(zone) ~= "string" or zone == "" then return end
+  subzone = type(subzone) == "string" and subzone or ""
+  local inInstance = try(IsInInstance) and true or false
+  local key = zone .. "\0" .. subzone .. (inInstance and "\0i" or "")
+  if key == lastZone then return end
+  lastZone = key
+  recordEvent("zone", { zone = zone, subzone = subzone, instance = inInstance })
+end
+
 -- A reading of a unit (UNITS) of this character, at the end of reading it: stamps it in C.stamps[kind] and queues
 -- it, to be written within UNIT_WAIT seconds; a later reading replaces the one still waiting. The payload holds
 -- the fields as they are now and is turned into JSON only when written.
@@ -338,6 +403,7 @@ local function startSession(version, build)
   DB.session = string.format("%d-%04x", time(), math.random(0, 65535))
   DB.seq = 0
   stream.pending, stream.units, stream.written, stream.sent, stream.lastSeq, stream.lastWrite = {}, {}, {}, 0, nil, nil
+  stream.events, stream.eventsSent, lastZone = 0, 0, nil
   emit("start", { v = version, b = build })
 end
 
@@ -346,10 +412,11 @@ local function streamStatus()
   if not canLog() then return "stream off: this game has no C_Log, the page gets the data at the next /reload or logout." end
   if not (DB and DB.session) then return "stream: no session yet." end
   local line = "stream: session " .. DB.session .. ", " .. stream.sent .. (stream.sent == 1 and " record" or " records") .. " sent"
-  if not stream.lastWrite then return line .. ", nothing written yet." end
+  local events = "; events: " .. stream.events .. " recorded, " .. stream.eventsSent .. " written."
+  if not stream.lastWrite then return line .. ", nothing written yet" .. events end
   local age = math.max(0, time() - stream.lastWrite)
   return line .. ", last write " .. (age < 120 and (age .. " s") or age < 7200 and (math.floor(age / 60) .. " min")
-    or (math.floor(age / 3600) .. " h")) .. " ago."
+    or (math.floor(age / 3600) .. " h")) .. " ago" .. events
 end
 
 -- At PLAYER_LOGOUT, in the handler itself: everything pending, the end record and the padding. The end record's
@@ -2046,6 +2113,10 @@ function handlers.PLAYER_LOGOUT()
   endSession()
 end
 
+function handlers.PLAYER_ENTERING_WORLD() pcall(noteZone) end
+function handlers.ZONE_CHANGED() pcall(noteZone) end
+function handlers.ZONE_CHANGED_INDOORS() pcall(noteZone) end
+function handlers.ZONE_CHANGED_NEW_AREA() pcall(noteZone) end
 function handlers.BANKFRAME_OPENED() bankOpen = true; requestScan() end
 function handlers.BANKFRAME_CLOSED() bankOpen = false end
 function handlers.MERCHANT_SHOW()

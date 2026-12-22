@@ -149,7 +149,8 @@ class TheCharacterUnitIsLive(UnitTest):
         helper = self.start_helper()
         self.settles(helper)
         self.assertEqual(self.char(helper), {})
-        self.assertEqual([r["type"] for r in self.journal() if r["type"] != "price"], ["start"])   # the login's prices
+        self.assertEqual([r["type"] for r in self.journal() if r["type"] != "price"],
+                         ["start", "zone"])         # with the login's prices and zone event
         # The next whole reading brings everything.
         loot(self.game, 4338, 3, bag=1, slot=7)
         self.game.advance(31)

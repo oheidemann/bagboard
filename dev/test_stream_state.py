@@ -152,7 +152,7 @@ class SessionEnds(StreamStateTest):
         helper = self.start_helper()
         time.sleep(1)
         self.assertEqual(self.bags(helper), {})
-        self.assertEqual([r["type"] for r in self.journal()], ["start", "end"])
+        self.assertEqual([r["type"] for r in self.journal()], ["start", "zone", "end"])   # with the login's zone event
 
 
 class LiveOrSnapshot(StreamStateTest):
@@ -191,13 +191,13 @@ class InGame(StreamStateTest):
     def test_bb_reports_the_session_the_records_sent_and_the_last_write(self):
         self.game.start()
         self.game.run(NO_PRICES)
-        self.game.advance(40)                       # the start record and the login scan are out
+        self.game.advance(40)                       # the start record, the login's zone event and scan are out
         session = self.written("start")[-1][0]
         self.game.slash("")
         line = [l for l in self.game.chat_lines() if "stream" in l.lower()]
         self.assertEqual(len(line), 1, self.game.chat_lines())
         self.assertIn(session, line[0])
-        self.assertIn("2 records sent", line[0])
+        self.assertIn("3 records sent", line[0])
         self.assertIn("last write 8 s ago", line[0])
 
     def test_bb_says_when_the_game_has_no_log(self):

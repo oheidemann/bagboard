@@ -18,7 +18,7 @@ for the format.
 - **Protocol** `BagBoard/1`. The helper skips lines of any other version.
 - **Session**: `<start time>-<4 hex digits>`, a new one at every login and `/reload`. The addon keeps it in
   `BagBoardDB.session`, so the snapshot names the session it ends.
-- **seq**: counts every reading of the session, streamed or not, from 1. The addon keeps the latest in `BagBoardDB.seq`.
+- **seq**: counts every reading and every event of the session, streamed or not, from 1. The addon keeps the latest in `BagBoardDB.seq`.
   A record is known by session and seq. Parts of one record share its seq.
 - **Type**: lower case letters, digits and `_`.
 - **part/total**: a payload above 1,600 bytes is cut into parts, each a line of its own with the same session, seq and
@@ -55,8 +55,10 @@ for the format.
   rule stays right: when the snapshot comes, its newer stamp wins with the same content. Only the times differ: the
   served `updated` ("synced … ago" on the page) stays at the last reading that changed something until the snapshot. There is at most one padding every 2 seconds, so an
   urgent record is in the file within about 2 seconds (plus the client's half second).
-- At `PLAYER_LOGOUT` (also at `/reload`) the handler itself writes everything pending, the end record and the
-  padding (`endSession()`). A timer would no longer run.
+- Events get no padding of their own: they ride along with the next batch written for any other reason, in the
+  order of seq; alone, they go out 5 minutes after the first of them was recorded (see "Events").
+- At `PLAYER_LOGOUT` (also at `/reload`) the handler itself writes everything pending (events too), the end record
+  and the padding (`endSession()`). A timer would no longer run.
 - **Log growth**: every batch costs about 100 KB of padding, and the padding cannot shrink with the records before it
   (the client writes its buffer when it crosses its limit and keeps what came after: the padding after the last record
   must fill a whole buffer by itself). So the log grows by the number of batches. Measured in the mock
@@ -156,6 +158,59 @@ found in any of its maps, and each key is an observation of its own, merged and 
 did not name stays as it was. `floor=False` lets a table keep keys with stamps older than its fallback (keys not read
 again); `newest` sets a field of the merged table to the newest stamp's `at`.
 
+## Events
+
+An event is something that happened in game, recorded once and never replaced (a zone change, later a sale, a
+loot, a landing). It is a record type of its own, one per kind of event, next to readings and facts. The board's
+state comes from readings and facts alone; events are journaled for the agent and never merged
+(`docs/adr/0001-events-beside-readings.md`). The design is in `.scratch/agent-events/spec.md`.
+
+- **Addon**: `recordEvent(kind, fields)` records one. It adds `c` (the character), `at` (now) and, where the game
+  gives one, the place: `map` (the UI map ID, `C_Map.GetBestMapForUnit`) and `x`, `y` in percent with one decimal
+  (`C_Map.GetPlayerMapPosition`; `playerPlace()`). Inside an instance (`IsInInstance()`), or where the map or the
+  position is missing or a secret value, the place is left out; fields that set `map` themselves keep theirs. The
+  event takes the next seq (the counter counts readings and events) and, when written, `prev` like every record.
+  Fields name items, quests, recipes and currencies by ID, NPCs by ID and name, objects, zones and subzones by
+  name; never another player's name or GUID.
+- **Writing**: an event is queued with a deadline of 5 minutes (`EVENT_WAIT`) and no urgency. `flush()` writes the
+  pending events with any other record that is due (a unit, an edit, prices, the start record); when only events are
+  pending and none is due, it puts them back and waits for the first deadline: an event alone costs one padding at
+  most every 5 minutes, an event next to a reading none. A unit that changed nothing does not carry them (it is
+  not written). At logout and `/reload` they go out in the handler with everything else; a crash loses those not
+  written yet, as it loses readings.
+- **Helper**: every record type that is neither session control (`start`, `end`), an `edit`, nor one of `KINDS`
+  (readings and facts) is an event (`is_event()`). It is journaled like every record; nothing else happens to it, so
+  a new event type needs no change in the helper. `/data` and `/mtime`'s `version` do not change with events.
+- `/bb` prints how many events the session recorded and how many it wrote, after the stream's line.
+
+### GET /events
+
+The journaled events of every month, oldest first (by `at`, then the session's start, then seq), as
+`{"events": [{"session", "seq", "type", "char", "at", "data": the payload without c, at and prev}]}`. Readings,
+facts, edits and session control records are left out. Filters, all optional, combined: `char` (the character's
+key), `session`, `type` (several, comma-separated), `since` and `until` (epoch seconds, inclusive, on `at`),
+`limit` (only the newest N). A filter that cannot be read gives 400. Same Host and Origin checks as every endpoint.
+
+### GET /now
+
+Where a character is and what it has, `?char=<key>`, by default the character of the last record the stream brought
+(404 for a character the helper knows nothing of). Put together from parts (`NOW_PARTS` in the helper, each a
+function of the character's events, its sessions and the merged game data giving some of the fields; a new field is
+a new part):
+
+| Field | What |
+|---|---|
+| `char` | the character's key |
+| `live` | its newest session has not ended (after a crash it stays open until the next session) |
+| `session`, `last` | that session; `last`: `{at, read}` of its last record |
+| `place` | `{zone, subzone, instance, map, x, y, at, event}` from its newest event naming a zone (`map`, `x`, `y` null where that event had no place) |
+| `position` | `{map, x, y, at, event}` from its newest event with a place |
+| `flight` | null (no flight events yet) |
+| `gold`, `level` | `{copper, at}` and `{value, at}` from its newest character reading (snapshot or stream) |
+| `events` | its last 20 events, oldest first, as `/events` serves them |
+
+For a character not logged in these are the last known values, each with its time.
+
 ## Records
 
 | Type | Payload (besides `c`, `at`) | Unit or keyed fact | Key | Urgency | Trigger | What the helper does |
@@ -165,6 +220,7 @@ again); `newest` sets a field of the merged table to the newest stamp's `at`.
 | `char` | the character unit's fields (the addon's `UNITS.char`): `name`, `realm`, `class`, `classFile`, `race`, `faction`, `locale`, `ruleset`, `region`, `bags`, `slots`, `free`, `equipped`, `items`, `questLog`, `skills`, `talents`, `level`, `money`, `questie`, `auctionator`, `addonVersion`, `addonBuild`, `updated`, as in `BagBoardDB.chars[c]`; `at` is the end of the scan | unit | character | within 30 s, a later scan replacing a waiting one; usually in several parts | every scan (`scan()`: login, bags, money, level, quests, skills, talents, equipment) | newest wins against the snapshot's `stamps.char`, then served and used by the recommendations |
 | `bank` | the bank unit's fields (`UNITS.bank`): `bank`, `bankSlots`, `bankFree`, `bankUpdated`, `bankItems` (the bank's items as `items` describes them); `at` is the end of the scan | unit | character | within 30 s, like `char` | a scan while the bank is open (`BANKFRAME_OPENED`, bag and bank slot changes); a scan with the bank closed sends none | newest wins against the snapshot's `stamps.bank` (fallback `bankUpdated`); then the character's `items` describe exactly what `bags`, `bank` and `equipped` hold, missing ones from `bankItems` |
 | `price` | `h` the auction house (`priceKey()`: realm and faction), `p` item to auction price in copper, `age` item to days since Auctionator saw it, `v` item to merchant price in copper (may be a fraction); only items with an auction or a merchant price whose values (price, age or merchant price) differ from the saved table's, so a login sends nothing until Auctionator learned something new (addon 0.13.2); `at` is the scan | keyed fact, many keys to a record | auction house, item | urgent; a full scan is about 75 records of one line (2,300 items: 173 KB of log with the padding, measured in the mock) | `scanPrices()`: 8 s after login, a second after `AUCTION_HOUSE_CLOSED`, `/bb sync` | per item into `prices[h].p`, `.age`, `.v` (a key the record lacks goes from that map), newest stamp against the snapshot's `prices[h].stamps[item]`, fallback `prices[h].at` for a table without stamps; an item the snapshot has neither a stamp nor a value for keeps the stream's copy (read only by another client); the merged table's `at` is the newest price's |
+| `zone` (event) | `zone` (`GetRealZoneText()`), `subzone` (`GetSubZoneText()`, "" for none), `instance` (in an instance or not), and the place (`map`, `x`, `y`) where there is one | event | none | rides along, at most 5 min | `PLAYER_ENTERING_WORLD` (every login, `/reload` and loading screen: a session's first zone event says where it starts), `ZONE_CHANGED`, `ZONE_CHANGED_INDOORS`, `ZONE_CHANGED_NEW_AREA`, when zone, subzone or instance differ from the session's last zone event; none while on a flight (`UnitOnTaxi`) | journaled; `/events`, `/now` |
 | `edit` | `id` item ID, `d` decision (`keep`, `forever`, `auction`, `toss`, `twink`, `craft`) or `""` for cleared; `at` is when it was changed | keyed fact | character, item | urgent | Alt+click menu, `/bb keep\|forever\|sell\|twink\|clear`, the sell guard's "Sell and unmark" | into the notes at once, through the in-game decisions guard |
 
 The guard for edits (`take_edits()`): per character, an edit older than the newest one taken over is dropped. From
