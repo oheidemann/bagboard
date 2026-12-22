@@ -9,7 +9,7 @@ What the addon tells the helper while the game runs, as a sequence of records.
 _Avoid_: feed, channel
 
 **Record**:
-One message of the stream: a reading, a fact or an event.
+One message of the stream: a reading, a fact, an event or a fault.
 _Avoid_: line, message
 
 **Session**:
@@ -47,3 +47,9 @@ _Avoid_: change, delta, diff
 **Agent**:
 A program that answers the player's questions about what their characters are doing and did, from the journal; while playing and afterwards.
 _Avoid_: bot, assistant
+
+## BagBoard's health
+
+**Fault**:
+A failure of the addon itself: not loading at all, or one of its parts failing while the game runs. Recorded once, like an event, but it says nothing about the play, so it is never one of the events.
+_Avoid_: error event, bug, crash (a crash is the game stopping)
