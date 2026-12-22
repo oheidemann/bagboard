@@ -130,7 +130,11 @@ function hooksecurefunc(name, fn, post)
   if type(name) == "table" then        -- hooksecurefunc(table, "method", fn)
     local t, m, orig = name, fn, name[fn]
     t[m] = function(...) local r = { orig(...) }; post(...); return unpack(r) end
-  elseif name == "HandleModifiedItemClick" then MODHOOKS[#MODHOOKS+1] = fn end
+  elseif name == "HandleModifiedItemClick" then MODHOOKS[#MODHOOKS+1] = fn
+  elseif type(_G[name]) == "function" then        -- hooksecurefunc("GlobalFunction", fn)
+    local orig = _G[name]
+    _G[name] = function(...) local r = { orig(...) }; fn(...); return unpack(r) end
+  end
 end
 function MODCLICK(link) MODHOOKS[#MODHOOKS](link) end
 -- Merchant: a buyback list that holds at most 12 sold items, and the confirm dialog.
@@ -327,6 +331,184 @@ end
 function dump(name) local buf = { "\n" .. name .. " = " }; ser(_G[name], "", buf); buf[#buf+1] = "\n"; return table.concat(buf) end
 '''
 
+# The auction house (modern, C_AuctionHouse) and its mail (ticket 04). Each call that the server answers does its work
+# a moment later (AH_LAG), as the real client does: a post-hook still sees the item where it was, the mail as it was.
+# AH.messages: which purchase messages the client sends ("item": AUCTION_HOUSE_PURCHASE_COMPLETED, "itemid":
+# ITEM_PURCHASED, "commodity": COMMODITY_PURCHASE_SUCCEEDED, "commodityid": COMMODITY_PURCHASED); AH.confirm: posts need a
+# confirmation (ConfirmPostItem / ConfirmPostCommodity). AH.listings: other players' auctions for PlaceBid.
+AUCTION_HOUSE = r"""
+for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_AUCTION_CREATED", "OWNED_AUCTIONS_UPDATED", "AUCTION_CANCELED",
+  "AUCTION_HOUSE_PURCHASE_COMPLETED", "ITEM_PURCHASED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PURCHASE_SUCCEEDED",
+  "COMMODITY_PURCHASE_FAILED", "COMMODITY_PURCHASED" }) do KNOWN_EVENTS[e] = 1 end
+AH_LAG = 0.3
+AH = { owned = {}, listings = {}, nextID = 7001, confirm = false,
+       messages = { item = true, itemid = true, commodity = true, commodityid = true } }
+local function itemLink(id) return "|cffffffff|Hitem:" .. id .. "::::|h[" .. ITEMS[id][1] .. "]|h|r" end
+ItemLocation = { CreateFromBagAndSlot = function(self, bag, slot) return { bag = bag, slot = slot } end }
+local function at(loc) return loc and BAGS[loc.bag] and BAGS[loc.bag][loc.slot] or nil end
+C_Item.GetItemID = function(loc) local s = at(loc); return s and s[1] end
+C_Item.GetItemLink = function(loc) local s = at(loc); return s and itemLink(s[1]) end
+C_Item.GetStackCount = function(loc) local s = at(loc); return s and s[2] end
+local byID = C_Item.GetItemInfo                 -- by name too, for items the client has seen
+C_Item.GetItemInfo = function(x)
+  if type(x) == "string" then for id, i in pairs(ITEMS) do if i[1] == x then return byID(id) end end return nil end
+  return byID(x)
+end
+local function deposit(id, duration, quantity) return math.floor(ITEMS[id][9] * quantity * duration * 0.15) end
+local function post(loc, duration, quantity, bid, buyout)
+  local id = C_Item.GetItemID(loc)
+  C_Timer.After(AH_LAG, function()
+    local s = at(loc)
+    s[2] = s[2] - quantity
+    if s[2] <= 0 then BAGS[loc.bag][loc.slot] = false end
+    local auction = { auctionID = AH.nextID, itemKey = { itemID = id }, itemLink = itemLink(id), quantity = quantity,
+      bidAmount = bid, buyoutAmount = buyout, status = 0, bidder = "Player-4711-0ABCDEF0" }
+    AH.nextID = AH.nextID + 1
+    AH.owned[#AH.owned + 1] = auction
+    fire("AUCTION_HOUSE_AUCTION_CREATED", auction.auctionID)
+    fire("OWNED_AUCTIONS_UPDATED")
+    fire("BAG_UPDATE_DELAYED")
+  end)
+end
+local function owned(id) for i, a in ipairs(AH.owned) do if a.auctionID == id then return a, i end end end
+C_AuctionHouse = {
+  PostItem = function(loc, duration, quantity, bid, buyout)
+    if AH.confirm then return true end
+    post(loc, duration, quantity, bid, buyout); return false
+  end,
+  ConfirmPostItem = function(loc, duration, quantity, bid, buyout) post(loc, duration, quantity, bid, buyout); return true end,
+  PostCommodity = function(loc, duration, quantity, unitPrice)
+    if AH.confirm then return true end
+    post(loc, duration, quantity, nil, unitPrice * quantity); return false
+  end,
+  ConfirmPostCommodity = function(loc, duration, quantity, unitPrice) post(loc, duration, quantity, nil, unitPrice * quantity); return true end,
+  CalculateItemDeposit = function(loc, duration, quantity) return deposit(C_Item.GetItemID(loc), duration, quantity) end,
+  CalculateCommodityDeposit = function(id, duration, quantity) return deposit(id, duration, quantity) end,
+  GetNumOwnedAuctions = function() return #AH.owned end,
+  GetOwnedAuctionInfo = function(i) return AH.owned[i] end,
+  GetCancelCost = function(id) local a = owned(id); return a and math.floor((a.buyoutAmount or 0) * 0.05) or 0 end,
+  CancelAuction = function(id)
+    C_Timer.After(AH_LAG, function()
+      local a, i = owned(id)
+      if not a then return end
+      table.remove(AH.owned, i)
+      fire("AUCTION_CANCELED", id)
+      fire("OWNED_AUCTIONS_UPDATED")
+    end)
+  end,
+  GetAuctionInfoByID = function(id) return AH.listings[id] end,
+  PlaceBid = function(id, amount)
+    local a = AH.listings[id]
+    C_Timer.After(AH_LAG, function()
+      if not (a and a.buyoutAmount and amount >= a.buyoutAmount) then return end
+      AH.listings[id] = nil
+      if AH.messages.item then fire("AUCTION_HOUSE_PURCHASE_COMPLETED", id) end
+      if AH.messages.itemid then fire("ITEM_PURCHASED", a.itemKey.itemID) end
+    end)
+  end,
+  StartCommoditiesPurchase = function(id, quantity)
+    C_Timer.After(AH_LAG, function() local unit = AH.commodity[id]; fire("COMMODITY_PRICE_UPDATED", unit, unit * quantity) end)
+  end,
+  ConfirmCommoditiesPurchase = function(id, quantity)
+    C_Timer.After(AH_LAG, function()
+      if AH.messages.commodity then fire("COMMODITY_PURCHASE_SUCCEEDED") end
+      if AH.messages.commodityid then fire("COMMODITY_PURCHASED", id, quantity) end
+    end)
+  end,
+}
+AH.commodity = {}
+-- Another player's auction for sale: id -> AuctionInfo (the bidder field names another player: never to be stored).
+function AH_LIST(id, item, buyout, count)
+  AH.listings[id] = { itemKey = { itemID = item }, itemLink = itemLink(item), buyoutAmount = buyout, quantity = count or 1,
+    bidder = "Player-4711-0BEEF001" }
+end
+
+-- The auction house's mail: subjects as the client's global strings make them, and the invoice of a sale or a win.
+AUCTION_SOLD_MAIL_SUBJECT = "Auktion erfolgreich: %s"
+AUCTION_EXPIRED_MAIL_SUBJECT = "Auktion abgelaufen: %s"
+AUCTION_WON_MAIL_SUBJECT = "Auktion gewonnen: %s"
+AUCTION_REMOVED_MAIL_SUBJECT = "Auktion abgebrochen: %s"
+AUCTION_OUTBID_MAIL_SUBJECT = "Überboten: %s"
+INBOX = INBOX or {}
+-- A mail from the auction house: kind "sold" (money, invoice "seller" naming the buyer), "expired" (the items back,
+-- no invoice), "won" (the item, invoice "buyer" naming the seller). Returns its index.
+function AH_MAIL(kind, item, count, price, buyer)
+  local name = ITEMS[item][1]
+  local m = { sender = "Auktionshaus", money = 0, items = {}, days = 29.9, ah = true }
+  if kind == "sold" then
+    local cut = math.floor(price * 0.05)
+    local dep = math.floor(ITEMS[item][9] * count * 0.3)
+    m.subject = AUCTION_SOLD_MAIL_SUBJECT:format(name)
+    m.money = price - cut + dep
+    m.invoice = { "seller", name, buyer, price, price, dep, cut, 0, 0, 0, count, false }
+    m.body = "Verkauft an " .. buyer
+  elseif kind == "won" then
+    m.subject = AUCTION_WON_MAIL_SUBJECT:format(name)
+    m.items = { { item, count } }
+    m.invoice = { "buyer", name, buyer, price, price, 0, 0, 0, 0, 0, count, false }
+  else
+    m.subject = AUCTION_EXPIRED_MAIL_SUBJECT:format(name)
+    m.items = { { item, count } }
+  end
+  table.insert(INBOX, 1, m)
+  fire("MAIL_INBOX_UPDATE")
+  return 1
+end
+GetInboxNumItems = GetInboxNumItems or function() return #INBOX, #INBOX end
+GetInboxHeaderInfo = GetInboxHeaderInfo or function(i)
+  local m = INBOX[i]; if not m then return nil end
+  local first = m.items[1]
+  return nil, nil, m.sender, m.subject, m.money, 0, m.days, #m.items, false, false, false, not m.ah, false,
+    first and first[2], first and itemLink(first[1])
+end
+GetInboxItem = GetInboxItem or function(i, a)
+  local x = INBOX[i] and INBOX[i].items[a]; if not x then return nil end
+  return ITEMS[x[1]][1], x[1], 134000, x[2], ITEMS[x[1]][2], true, false
+end
+GetInboxItemLink = GetInboxItemLink or function(i, a) local x = INBOX[i] and INBOX[i].items[a]; return x and itemLink(x[1]) end
+GetInboxInvoiceInfo = function(i) local m = INBOX[i]; if m and m.invoice then return unpack(m.invoice) end end
+-- A take is done when the server answers: until then the mail still holds what was taken.
+local function settle(m, take)
+  C_Timer.After(AH_LAG, function()
+    take(m)
+    if m.money == 0 and #m.items == 0 then for i, x in ipairs(INBOX) do if x == m then table.remove(INBOX, i) end end end
+    fire("MAIL_INBOX_UPDATE")
+  end)
+end
+TakeInboxMoney = TakeInboxMoney or function(i) local m = INBOX[i]; if m then settle(m, function() m.money = 0 end) end end
+TakeInboxItem = TakeInboxItem or function(i, a) local m = INBOX[i]; if m then local x = m.items[a or 1]
+  settle(m, function() for k, y in ipairs(m.items) do if y == x then table.remove(m.items, k) end end end) end end
+AutoLootMailItem = AutoLootMailItem or function(i) local m = INBOX[i]; if m then settle(m, function() m.money = 0; m.items = {} end) end end
+for _, e in ipairs({ "MAIL_SHOW", "MAIL_INBOX_UPDATE" }) do KNOWN_EVENTS[e] = 1 end
+"""
+
+# Auctionator's event bus and its selling tab's post (internal, ticket 04): AUCTIONATOR_POST posts a stack the way
+# Auctionator's SaleItem:PostItem does, then fires "selling_auction_created".
+AUCTIONATOR_EVENTS = r"""
+Auctionator.Selling = { Events = { AuctionCreated = "selling_auction_created" } }
+Auctionator.EventBus = { listeners = {} }
+function Auctionator.EventBus:Register(listener, events)
+  for _, e in ipairs(events) do self.listeners[e] = self.listeners[e] or {}; table.insert(self.listeners[e], listener) end
+  return self
+end
+function Auctionator.EventBus:Fire(source, event, ...)
+  for _, l in ipairs(self.listeners[event] or {}) do l:ReceiveEvent(event, ...) end
+end
+function AUCTIONATOR_POST(bag, slot, quantity, buyout, bid, hours)
+  local loc = ItemLocation:CreateFromBagAndSlot(bag, slot)
+  local link = C_Item.GetItemLink(loc)
+  local duration = ({ [12] = 1, [24] = 2, [48] = 3 })[hours or 24]
+  local commodity = ITEMS[C_Item.GetItemID(loc)][7] > 1
+  if commodity then
+    C_AuctionHouse.PostCommodity(loc, duration, quantity, buyout)
+  else
+    C_AuctionHouse.PostItem(loc, duration, quantity, bid, buyout)
+  end
+  Auctionator.EventBus:Fire({}, Auctionator.Selling.Events.AuctionCreated,
+    { itemLink = link, quantity = quantity, buyoutAmount = buyout, bidAmount = bid })
+end
+"""
+
 # Other addons the player has, run after Notes.lua and before BagBoard: Auctionator's public functions (a price for
 # even item IDs, none for odd ones) and its selling tab (not public); a price list when Notes.lua has none.
 OTHER_ADDONS = r'''
@@ -372,7 +554,7 @@ class Game:
     echo: print the chat to stdout. now: the clock's start, the computer's time by default."""
 
     def __init__(self, addon_dir=ADDON_SOURCE, saved_path=None, log_path=None, name="Olpheer", realm="Heathbloke",
-                 notes=None, echo=False, now=None):
+                 notes=None, echo=False, now=None, auctionator=True):
         self.addon_dir, self.saved_path, self.log_path = addon_dir, saved_path, log_path
         self.name, self.realm, self.notes, self.echo = name, realm, notes, echo
         self._now = time.time() if now is None else now
@@ -380,6 +562,7 @@ class Game:
         _seeds[0] += 1
         self._seed = _seeds[0]
         self.lua = None
+        self.auctionator = auctionator      # False: a client without Auctionator (no Auctionator globals)
         self.chat = []          # every chat line of every session of this client
 
     # --- the clock ---
@@ -408,6 +591,7 @@ class Game:
         lua = lua51.LuaRuntime(unpack_returned_tuples=True)
         lua.execute(CLIENT)
         lua.execute(WORLD)
+        lua.execute(AUCTION_HOUSE)
         g = lua.globals()
         g.NOW, g.BOOT, g.ECHO = self._now, self._boot, self.echo
         g.CHAR.name, g.CHAR.realm = self.name, self.realm
@@ -426,6 +610,11 @@ class Game:
             elif self.notes:
                 lua.execute(self.notes)
         lua.execute(OTHER_ADDONS)
+        if self.auctionator:
+            lua.execute(AUCTIONATOR_EVENTS)
+        else:
+            lua.execute("local n = {} for k in pairs(_G) do if type(k) == 'string' and k:find('^Auctionator') then "
+                        "n[#n+1] = k end end for _, k in ipairs(n) do _G[k] = nil end")
         for name in files:
             path = os.path.join(self.addon_dir, name)
             if os.path.exists(path):

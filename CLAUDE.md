@@ -131,7 +131,7 @@ Two account talents change the payouts, both in the client tables: Leistungsbonu
 
 ## Auctionator's selling tab
 
-The one place where BagBoard goes beyond Auctionator's public functions (there are none for selling). At login the addon hooks two of its mixins before the auction house creates its frames (`hookAuctionator()`); both are internals, so an Auctionator update may rename them, and then nothing happens (no error).
+One of two places where BagBoard goes beyond Auctionator's public functions (there are none for selling); the other is the `post` event, which listens to Auctionator's internal event bus for its "auction created" message (`listenToAuctionator()`, docs/stream.md). At login the addon hooks two of its mixins before the auction house creates its frames (`hookAuctionator()`); both are internals, so an Auctionator update may rename them, and then nothing happens (no error).
 
 - `AuctionatorGroupsViewItemMixin:SetItemInfo` (the item list of the selling tab, also the item on the sale form): a badge in the icon's top left corner (`setBadge()`): a gold coin where the item goes to auction, with the number where that is less than Auctionator shows; a red cross (the loot "pass" icon) where the item has a decision but none of it goes to auction; nothing without a decision.
 - `AuctionatorSaleItemMixin:SetQuantity` (Auctionator filling in the quantity for the item picked): BagBoard sets it after (`setQuantity()`), at most Auctionator's post limit (what the bags hold), only where some of it goes to auction; where none does, Auctionator's own quantity stays and the cross is the only warning (the player asked not to be hindered from posting, 13 Dec 2026).

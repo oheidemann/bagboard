@@ -1552,6 +1552,310 @@ local function hookAuctionator()
 end
 
 ---------------------------------------------------------------------------
+-- Auction house events (docs/stream.md, "Records"): post, cancel, ahbuy, and the auction house's mail as it is
+-- taken (ahsold, ahexpired, ahwon). Gold in copper. Never another player's name: the owned auctions' and the
+-- listings' bidder and the invoices' player are never read into anything kept.
+---------------------------------------------------------------------------
+
+local ahFrame = CreateFrame("Frame")
+local ahHandlers = {}
+local DURATION_HOURS = { 12, 24, 48 }            -- the post functions' duration index
+
+local function linkID(link) return type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil end
+local function maxStack(itemID)
+  return select(8, try(C_Item and C_Item.GetItemInfo or GetItemInfo, itemID))
+end
+local function copperOf(v) v = plain(v); return type(v) == "number" and v > 0 and v or nil end
+
+-- Posting. A hook on each post function notes the post (item and deposit read while the location still holds the
+-- item); it is recorded when the auction house says it created the auction (AUCTION_HOUSE_AUCTION_CREATED), when
+-- Auctionator's "auction created" message comes (right after its own call of a post function), or else POST_WAIT
+-- seconds later. A confirmation (ConfirmPostItem / ConfirmPostCommodity) of the same post is the same post.
+local POST_WAIT, POST_SAME = 5, 60
+local posts = {}                 -- noted posts, oldest first: { fields, sig, recorded, t }
+local function recordPost(p)
+  if p.recorded then return end
+  p.recorded, p.t = true, GetTime()
+  recordEvent("post", p.fields)
+end
+local function notePost(confirm, loc, duration, quantity, bid, buyout, commodity)
+  local item = plain(try(C_Item.GetItemID, loc)) or linkID(plain(try(C_Item.GetItemLink, loc)))
+  duration, quantity = plain(duration), plain(quantity)
+  if type(item) ~= "number" or type(quantity) ~= "number" then return end
+  local deposit = commodity and try(C_AuctionHouse.CalculateCommodityDeposit, item, duration, quantity)
+    or not commodity and try(C_AuctionHouse.CalculateItemDeposit, loc, duration, quantity)
+  local fields = { item = item, count = quantity, bid = copperOf(bid), buyout = copperOf(buyout),
+    duration = DURATION_HOURS[duration], deposit = plain(deposit) }
+  local sig = table.concat({ item, quantity, tostring(fields.bid), tostring(fields.buyout), tostring(duration) }, ":")
+  local now = GetTime()
+  for i = #posts, 1, -1 do
+    if now - posts[i].t > POST_SAME then table.remove(posts, i) end
+  end
+  if confirm then
+    for _, p in ipairs(posts) do
+      if p.sig == sig then p.t = now; return end
+    end
+  end
+  local p = { fields = fields, sig = sig, t = now }
+  posts[#posts + 1] = p
+  C_Timer.After(POST_WAIT, function() pcall(recordPost, p) end)
+end
+function ahHandlers.AUCTION_HOUSE_AUCTION_CREATED()
+  for _, p in ipairs(posts) do
+    if not p.recorded then recordPost(p); return end
+  end
+end
+-- Auctionator's message: { itemLink, quantity, buyoutAmount (per piece for a commodity), bidAmount }.
+local function auctionatorPosted(data)
+  if type(data) ~= "table" then return end
+  local item, quantity = linkID(plain(data.itemLink)), plain(data.quantity)
+  if type(item) ~= "number" or type(quantity) ~= "number" then return end
+  for _, p in ipairs(posts) do
+    if not p.recorded and p.fields.item == item and p.fields.count == quantity then recordPost(p); return end
+  end
+  local buyout, bid = copperOf(data.buyoutAmount), copperOf(data.bidAmount)
+  if buyout and not bid and (maxStack(item) or 1) > 1 then buyout = buyout * quantity end
+  recordEvent("post", { item = item, count = quantity, bid = bid, buyout = buyout })
+end
+local auctionatorListening = false
+local function listenToAuctionator()
+  local a = _G.Auctionator
+  local bus = type(a) == "table" and a.EventBus
+  local created = type(a) == "table" and type(a.Selling) == "table" and type(a.Selling.Events) == "table"
+    and a.Selling.Events.AuctionCreated
+  if auctionatorListening or type(bus) ~= "table" or type(bus.Register) ~= "function" or type(created) ~= "string" then
+    return
+  end
+  local listener = { ReceiveEvent = function(_, event, data)
+    if event == created then pcall(auctionatorPosted, data) end
+  end }
+  bus:Register(listener, { created })
+  auctionatorListening = true
+end
+
+-- Cancelling. The hook on CancelAuction notes what the auction was (from the owned auctions, while they still list
+-- it) and the fee; AUCTION_CANCELED records it, once per auction.
+local cancels = {}               -- auctionID -> fields
+local function noteCancel(auctionID)
+  auctionID = plain(auctionID)
+  if type(auctionID) ~= "number" then return end
+  local fields = { auction = auctionID, cost = copperOf(try(C_AuctionHouse.GetCancelCost, auctionID)) }
+  for i = 1, plain(try(C_AuctionHouse.GetNumOwnedAuctions)) or 0 do
+    local a = try(C_AuctionHouse.GetOwnedAuctionInfo, i)
+    if type(a) == "table" and plain(a.auctionID) == auctionID then
+      fields.item = itemIDOf(a)
+      fields.count = plain(a.quantity)
+      fields.bid, fields.buyout = copperOf(a.bidAmount), copperOf(a.buyoutAmount)
+      break
+    end
+  end
+  cancels[auctionID] = fields
+end
+function ahHandlers.AUCTION_CANCELED(auctionID)
+  auctionID = plain(auctionID)
+  local fields = cancels[auctionID]
+  if not fields then return end
+  cancels[auctionID] = nil
+  recordEvent("cancel", fields)
+end
+
+-- Buying. An item auction is bought out with PlaceBid (a bid at least the buyout), a commodity with
+-- StartCommoditiesPurchase, its price quote (COMMODITY_PRICE_UPDATED) and ConfirmCommoditiesPurchase. Clients differ
+-- in which purchase messages they send: AUCTION_HOUSE_PURCHASE_COMPLETED (auction) or ITEM_PURCHASED (item) for an
+-- item, COMMODITY_PURCHASE_SUCCEEDED or COMMODITY_PURCHASED (item, count) for a commodity. The first one that comes
+-- records the purchase; the other one of the pair, if it comes, then finds it counted (twins).
+local buys = {}                  -- waiting item purchases, oldest first: { fields }
+local quote, commodity           -- the commodity purchase being priced, and the one confirmed
+local twins = {}                 -- message name -> key -> how many twin messages are still to come
+local function expectTwin(message, key)
+  twins[message] = twins[message] or {}
+  twins[message][key] = (twins[message][key] or 0) + 1
+end
+local function isTwin(message, key)
+  local n = twins[message] and twins[message][key]
+  if not n or n <= 0 then return false end
+  twins[message][key] = n - 1
+  return true
+end
+local function noteBid(auctionID, amount)
+  auctionID, amount = plain(auctionID), plain(amount)
+  local a = try(C_AuctionHouse.GetAuctionInfoByID, auctionID)
+  if type(a) ~= "table" or type(amount) ~= "number" then return end
+  local buyout = copperOf(a.buyoutAmount)
+  if not buyout or amount < buyout then return end       -- a bid, not a purchase
+  local count = plain(a.quantity)
+  buys[#buys + 1] = { auction = auctionID, item = itemIDOf(a), count = type(count) == "number" and count or 1,
+    price = amount }
+end
+local function bought(i)
+  local fields = table.remove(buys, i)
+  recordEvent("ahbuy", fields)
+  return fields
+end
+function ahHandlers.AUCTION_HOUSE_PURCHASE_COMPLETED(auctionID)
+  auctionID = plain(auctionID)
+  if isTwin("AUCTION_HOUSE_PURCHASE_COMPLETED", auctionID) then return end
+  for i, b in ipairs(buys) do
+    if b.auction == auctionID then
+      local fields = bought(i)
+      if fields.item then expectTwin("ITEM_PURCHASED", fields.item) end
+      return
+    end
+  end
+end
+function ahHandlers.ITEM_PURCHASED(itemID)
+  itemID = plain(itemID)
+  if isTwin("ITEM_PURCHASED", itemID) then return end
+  for i, b in ipairs(buys) do
+    if b.item == itemID then
+      expectTwin("AUCTION_HOUSE_PURCHASE_COMPLETED", bought(i).auction)
+      return
+    end
+  end
+end
+local function noteCommodity(itemID, quantity)
+  itemID, quantity = plain(itemID), plain(quantity)
+  if type(itemID) ~= "number" or type(quantity) ~= "number" then return end
+  quote = { item = itemID, count = quantity }
+end
+function ahHandlers.COMMODITY_PRICE_UPDATED(unitPrice, totalPrice)
+  if quote then quote.price = copperOf(totalPrice) end
+end
+local function confirmCommodity(itemID, quantity)
+  itemID, quantity = plain(itemID), plain(quantity)
+  if not (quote and quote.item == itemID) then quote = { item = itemID } end
+  quote.count = type(quantity) == "number" and quantity or quote.count
+  commodity, quote = quote, nil
+end
+local function commodityBought(count)
+  local fields = commodity
+  commodity = nil
+  if type(count) == "number" and count > 0 and count ~= fields.count then
+    if fields.price and fields.count and fields.count > 0 then fields.price = math.floor(fields.price * count / fields.count + 0.5) end
+    fields.count = count
+  end
+  recordEvent("ahbuy", fields)
+  return fields
+end
+function ahHandlers.COMMODITY_PURCHASE_SUCCEEDED()
+  if isTwin("COMMODITY_PURCHASE_SUCCEEDED", 0) or not commodity then return end
+  expectTwin("COMMODITY_PURCHASED", commodityBought().item)
+end
+function ahHandlers.COMMODITY_PURCHASED(itemID, quantity)
+  itemID = plain(itemID)
+  if isTwin("COMMODITY_PURCHASED", itemID) or not (commodity and commodity.item == itemID) then return end
+  commodityBought(plain(quantity))
+  expectTwin("COMMODITY_PURCHASE_SUCCEEDED", 0)
+end
+function ahHandlers.COMMODITY_PURCHASE_FAILED() commodity = nil end
+
+-- The auction house's mail, recorded as it is taken (TakeInboxMoney, TakeInboxItem, AutoLootMailItem, read in their
+-- hooks while the mail still holds what was taken): a sale (ahsold: the money received, and from the invoice the
+-- price, deposit and cut), an expired auction (ahexpired: the items back), a won one (ahwon: the items, the price).
+-- The invoice (GetInboxInvoiceInfo) tells sale and win apart; without one, the subject does, matched against the
+-- client's own strings (AUCTION_SOLD_MAIL_SUBJECT and so on). The invoice's third value is the other player's name:
+-- it is never kept. A sale whose money is still pending (seller_temp_invoice) is recorded when its money comes.
+local MAIL_SUBJECTS = { AUCTION_SOLD_MAIL_SUBJECT = "ahsold", AUCTION_EXPIRED_MAIL_SUBJECT = "ahexpired",
+  AUCTION_WON_MAIL_SUBJECT = "ahwon" }
+local MAIL_SAME = 10             -- the same mail taken again this soon (clicked twice before the server answered)
+local mailsTaken = {}            -- { sig, days, t }
+local function itemByName(name)
+  if type(name) ~= "string" or name == "" then return nil end
+  return linkID(plain(select(2, try(C_Item and C_Item.GetItemInfo or GetItemInfo, name))))
+end
+local function auctionMail(index, what)
+  local _, _, _, subject, mailMoney, _, daysLeft, itemCount = try(GetInboxHeaderInfo, index)
+  subject, mailMoney, daysLeft = plain(subject), plain(mailMoney), plain(daysLeft)
+  if type(subject) ~= "string" then return end
+  local invoiceType, itemName, _, bid, _, deposit, cut, _, _, _, count = try(GetInboxInvoiceInfo, index)
+  invoiceType = plain(invoiceType)
+  if invoiceType == "seller_temp_invoice" then return end
+  local kind = invoiceType == "seller" and "ahsold" or invoiceType == "buyer" and "ahwon" or nil
+  local named
+  for global, k in pairs(MAIL_SUBJECTS) do
+    local pattern = formatPattern(rawget(_G, global))
+    local name = pattern and subject:match(pattern)
+    if name and (not kind or kind == k) then kind, named = k, name end
+  end
+  if not kind or (kind == "ahsold") ~= (what ~= "item") and what ~= "all" then return end
+  if kind == "ahsold" and not (type(mailMoney) == "number" and mailMoney > 0) then return end
+  local now = GetTime()
+  local sig = table.concat({ subject, tostring(mailMoney), tostring(plain(itemCount)) }, "|")
+  for i = #mailsTaken, 1, -1 do
+    local m = mailsTaken[i]
+    if now - m.t > MAIL_SAME then
+      table.remove(mailsTaken, i)
+    elseif m.sig == sig and (type(daysLeft) ~= "number" or type(m.days) ~= "number" or math.abs(m.days - daysLeft) < 0.001) then
+      return
+    end
+  end
+  mailsTaken[#mailsTaken + 1] = { sig = sig, days = daysLeft, t = now }
+  local fields = {}
+  if kind == "ahsold" then
+    itemName = plain(itemName)
+    fields.item = itemByName(itemName) or itemByName(named)
+    fields.name = not fields.item and (itemName or named) or nil
+    count = plain(count)
+    fields.count = type(count) == "number" and count or nil
+    fields.money, fields.price, fields.deposit, fields.cut = mailMoney, copperOf(bid), copperOf(deposit), copperOf(cut)
+  else
+    local n = 0
+    for a = 1, rawget(_G, "ATTACHMENTS_MAX_RECEIVE") or 16 do
+      local _, id, _, c = try(GetInboxItem, index, a)
+      id, c = plain(id), plain(c)
+      if type(id) == "number" then
+        fields.item = fields.item or id
+        if id == fields.item then n = n + (type(c) == "number" and c or 1) end
+      end
+    end
+    fields.count = n > 0 and n or nil
+    if not fields.item then fields.item, fields.name = itemByName(named), not itemByName(named) and named or nil end
+    fields.money = copperOf(mailMoney)
+    if kind == "ahwon" then fields.price = copperOf(bid) end
+  end
+  recordEvent(kind, fields)
+end
+local function hookAuctionMail()
+  local function hook(name, what)
+    if type(_G[name]) == "function" then
+      hooksecurefunc(name, function(index) pcall(auctionMail, plain(index), what) end)
+    end
+  end
+  hook("TakeInboxMoney", "money")
+  hook("TakeInboxItem", "item")
+  hook("AutoLootMailItem", "all")
+end
+
+local function hookAuctionHouse()
+  pcall(hookAuctionMail)
+  local ah = _G.C_AuctionHouse
+  if type(ah) ~= "table" then return end
+  local function hook(name, fn)
+    if type(ah[name]) == "function" then hooksecurefunc(ah, name, function(...) pcall(fn, ...) end) end
+  end
+  hook("PostItem", function(loc, d, q, bid, buyout) notePost(false, loc, d, q, bid, buyout, false) end)
+  hook("ConfirmPostItem", function(loc, d, q, bid, buyout) notePost(true, loc, d, q, bid, buyout, false) end)
+  hook("PostCommodity", function(loc, d, q, unit) notePost(false, loc, d, q, nil, (plain(unit) or 0) * (plain(q) or 0), true) end)
+  hook("ConfirmPostCommodity", function(loc, d, q, unit) notePost(true, loc, d, q, nil, (plain(unit) or 0) * (plain(q) or 0), true) end)
+  hook("CancelAuction", noteCancel)
+  hook("PlaceBid", noteBid)
+  hook("StartCommoditiesPurchase", noteCommodity)
+  hook("ConfirmCommoditiesPurchase", confirmCommodity)
+  pcall(listenToAuctionator)
+end
+function ahHandlers.AUCTION_HOUSE_SHOW()
+  pcall(listenToAuctionator)
+  buys, quote, commodity, twins = {}, nil, nil, {}
+end
+
+ahFrame:SetScript("OnEvent", function(_, event, ...)
+  local h = ahHandlers[event]
+  if h then pcall(h, ...) end
+end)
+-- Its own frame, so that the auction house's events never clash with other handlers of the same events.
+for event in pairs(ahHandlers) do pcall(ahFrame.RegisterEvent, ahFrame, event) end
+
+---------------------------------------------------------------------------
 -- Changing a decision in game: Alt+click on an item, or /bb keep and so on
 ---------------------------------------------------------------------------
 
@@ -2096,6 +2400,7 @@ function handlers.PLAYER_LOGIN()
   if not DB.hideButton then makeButton():Show() end
   pcall(hookTooltips)
   if hooksecurefunc then pcall(hookAuctionator) end
+  if hooksecurefunc then pcall(hookAuctionHouse) end
   if hooksecurefunc and HandleModifiedItemClick then
     pcall(hooksecurefunc, "HandleModifiedItemClick", function(link) pcall(onModifiedItemClick, link) end)
   end
