@@ -12,7 +12,7 @@ import unittest
 from test_stream_events import NO_PRICES, EventTest
 from test_stream_units import KEY
 
-MERCHANT = {"npc": 3164, "npcName": "Jark"}
+MERCHANT = {"npc": 3164, "name": "Jark"}
 HERE = {"map": 1411, "x": 43.6, "y": 68.7}          # the mock's place: Durotar, Tal der Prüfungen
 TYPES = "?type=buy,sell,buyback,repair"
 
