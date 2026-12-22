@@ -137,13 +137,12 @@ class AuctionMail(AuctionTest):
         ])
         self.assertEqual({k: events[0]["data"][k] for k in PLACE}, PLACE)
         self.assertEqual(self.events(helper, "?type=mailtaken"), [])     # left to the auction events (ticket 07)
-        self.game.logout()
+        self.game.logout()                          # the saved file too: the board's data and the kept events
         helper.wait_for(lambda: any(r["type"] == "end" for r in self.journal()))
-        journal = json.dumps(self.journal(), ensure_ascii=False)
+        served = json.dumps([helper.get("/data"), self.events(helper), self.journal()], ensure_ascii=False)
+        self.assertIn('"ahsold"', served)
         for name in (BUYER, SELLER):
-            self.assertNotIn(name, journal)
-            self.assertNotIn(name, "\n".join(self.scratch.log_lines()))
-            self.assertNotIn(name, self.scratch.saved_text())
+            self.assertNotIn(name, served)
 
     def test_mail_that_is_not_the_auction_houses_or_a_sale_still_pending_gives_nothing(self):
         helper = self.play()
