@@ -552,6 +552,149 @@ local function deadAtLogin()
   if try(UnitIsGhost, "player") then deadState = "ghost" elseif try(UnitIsDead, "player") then deadState = "dead" end
 end
 
+-- Loot and kills (events loot and kill, docs/stream.md). Only the player's own loot window fires the loot events,
+-- and only kills with the player as the attacker count; the chat lines of others' loot are never read.
+-- A GUID's kind and its ID field: Creature-0-server-instance-zone-npcID-spawn, GameObject-... the same with the
+-- object's entry. Player and pet GUIDs, and kinds not known, give nothing.
+local function guidKind(guid)
+  guid = plain(guid)
+  if type(guid) ~= "string" then return nil end
+  local kind = guid:match("^(%a+)%-")
+  if kind == "Creature" or kind == "Vehicle" or kind == "GameObject" then
+    return kind, tonumber(guid:match("^%a+%-[^-]*%-[^-]*%-[^-]*%-[^-]*%-(%d+)"))
+  end
+  if kind == "Item" then return kind end
+  return nil
+end
+
+local function guidName(guid)
+  local name = plain(try(UnitNameFromGUID, guid))
+  if type(name) == "string" and name ~= "" then return name end
+  return nil
+end
+
+-- The last spell the player aimed at something by name (UNIT_SPELLCAST_SENT): gathering and opening spells name the
+-- node or chest, which is the object's name where the client does not give it for the GUID. Never a player.
+local castTarget
+local CAST_KEEP = 10            -- seconds a cast target counts for the next loot window
+
+local function isPlayerName(name)
+  if name == UnitName("player") or try(UnitIsPlayer, name) or try(UnitInParty, name) or try(UnitInRaid, name) then
+    return true
+  end
+  for _, unit in ipairs({ "target", "focus", "mouseover", "targettarget" }) do
+    if try(UnitIsPlayer, unit) and plain(try(UnitName, unit)) == name then return true end
+  end
+  return false
+end
+
+local function noteCast(unit, target)
+  if unit ~= "player" then return end
+  target = plain(target)
+  if type(target) ~= "string" or target == "" or isPlayerName(target) then
+    castTarget = nil
+    return
+  end
+  castTarget = { name = target, t = GetTime and GetTime() or 0 }
+end
+
+-- One source of a loot window, from a GUID: {kind = "creature", npc, name}, {kind = "object", id, name},
+-- {kind = "item", item}; nil for a secret GUID, a player's or a pet's.
+local function lootSource(guid)
+  local kind, id = guidKind(guid)
+  if kind == "Creature" or kind == "Vehicle" then
+    return { kind = "creature", npc = id, name = guidName(guid) }
+  elseif kind == "GameObject" then
+    local name = guidName(guid)
+    if not name and castTarget and (GetTime and GetTime() or 0) - castTarget.t <= CAST_KEEP then name = castTarget.name end
+    return { kind = "object", id = id, name = name }
+  elseif kind == "Item" then
+    return { kind = "item", item = plain(C_Item and try(C_Item.GetItemIDByGUID, guid)) }
+  end
+  return nil
+end
+
+-- The copper of a money slot, from its coin text ("1 Gold\n5 Silber", the client's GOLD_AMOUNT and the like).
+local function coinText(text)
+  if type(text) ~= "string" then return nil end
+  local copper, found = 0, false
+  for _, unit in ipairs({ { GOLD_AMOUNT, "Gold", 10000 }, { SILVER_AMOUNT, "Silber", 100 }, { COPPER_AMOUNT, "Kupfer", 1 } }) do
+    local fmt = type(unit[1]) == "string" and unit[1] or ("%d " .. unit[2])
+    local n = text:match((fmt:gsub("%%d", "(%%d+)")))
+    if n then copper, found = copper + tonumber(n) * unit[3], true end
+  end
+  return found and copper or nil
+end
+
+-- The loot window open now: read at LOOT_READY and again at LOOT_OPENED (fast autoloot empties it in between, so the
+-- fuller reading stays), recorded once at LOOT_CLOSED. window = {at, map, x, y, slots, sources, fromItem, fishing}.
+local lootOpen
+local function readLoot(fromItem)
+  local n = plain(try(GetNumLootItems)) or 0
+  if not lootOpen then
+    local map, x, y = playerPlace()
+    lootOpen = { at = time(), map = map, x = x, y = y, slots = {}, sources = {} }
+  end
+  if fromItem then lootOpen.fromItem = true end
+  if try(IsFishingLoot) then lootOpen.fishing = true end
+  local slots, sources, seen = {}, {}, {}
+  for i = 1, n do
+    local kind = plain(try(GetLootSlotType, i))
+    local _, name, count, currencyID = try(GetLootSlotInfo, i)
+    count, currencyID = plain(count), plain(currencyID)
+    local slot
+    if kind == 1 then
+      local link = plain(try(GetLootSlotLink, i))
+      local id = type(link) == "string" and tonumber(link:match("item:(%d+)"))
+      if id then slot = { item = id, n = type(count) == "number" and count or 1 } end
+    elseif kind == 2 then
+      local copper = coinText(plain(name))
+      if copper then slot = { money = copper } end
+    elseif kind == 3 and type(currencyID) == "number" then
+      slot = { currency = currencyID, n = type(count) == "number" and count or 1 }
+    end
+    if slot then
+      slots[#slots + 1] = slot
+      local from = { try(GetLootSourceInfo, i) }
+      for k = 1, #from, 2 do
+        local guid = plain(from[k])
+        if type(guid) == "string" and not seen[guid] then
+          seen[guid] = true
+          local source = lootSource(guid)
+          if source then sources[#sources + 1] = source end
+        end
+      end
+    end
+  end
+  if #slots > #lootOpen.slots then lootOpen.slots, lootOpen.sources = slots, sources end
+end
+
+local function closeLoot()
+  local w = lootOpen
+  lootOpen, castTarget = nil, nil
+  if not w or #w.slots == 0 then return end
+  local source = w.sources[1]
+  if w.fishing then source = { kind = "fishing" }
+  elseif not source and w.fromItem then source = { kind = "item" } end
+  local fields = { at = w.at, map = w.map, x = w.x, y = w.y, slots = w.slots, source = source }
+  if not w.fishing and #w.sources > 1 then fields.sources = w.sources end
+  recordEvent("loot", fields)
+end
+
+-- A kill (PARTY_KILL) by the player: the creature's NPC ID and name, and where; a secret target as hidden.
+local function noteKill(attacker, target)
+  attacker = plain(attacker)
+  local me = plain(try(UnitGUID, "player"))
+  if type(attacker) ~= "string" or attacker ~= me then return end
+  if plain(target) == nil then
+    recordEvent("kill", { hidden = true })
+    return
+  end
+  local kind, id = guidKind(target)
+  if kind ~= "Creature" and kind ~= "Vehicle" then return end
+  recordEvent("kill", { npc = id, name = guidName(target) })
+end
+
 -- A reading of a unit (UNITS) of this character, at the end of reading it: stamps it in C.stamps[kind] and queues
 -- it, to be written within UNIT_WAIT seconds; a later reading replaces the one still waiting. The payload holds
 -- the fields as they are now and is turned into JSON only when written.
@@ -2299,6 +2442,11 @@ function handlers.PLAYER_UNGHOST() pcall(noteAlive, true) end
 function handlers.ZONE_CHANGED() pcall(noteZone) end
 function handlers.ZONE_CHANGED_INDOORS() pcall(noteZone) end
 function handlers.ZONE_CHANGED_NEW_AREA() pcall(noteZone) end
+function handlers.LOOT_READY() pcall(readLoot) end
+function handlers.LOOT_OPENED(_, fromItem) pcall(readLoot, fromItem) end
+function handlers.LOOT_CLOSED() pcall(closeLoot) end
+function handlers.UNIT_SPELLCAST_SENT(unit, target) pcall(noteCast, unit, target) end
+function handlers.PARTY_KILL(attacker, target) pcall(noteKill, attacker, target) end
 function handlers.BANKFRAME_OPENED() bankOpen = true; requestScan() end
 function handlers.BANKFRAME_CLOSED() bankOpen = false end
 function handlers.MERCHANT_SHOW()

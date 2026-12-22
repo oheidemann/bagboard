@@ -2971,6 +2971,142 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, json.dumps({"ok": True, "notes": notes, "mtime": mtime}))
 
 
+# ---------- thinning the journal ----------
+# Once a month is over, its journal file keeps every event, edit, session start and end and fact (price), and of
+# the readings (the units of KINDS) the last of each unit per session in every THIN_SLOT seconds of epoch time, by
+# the reading's at: so one every 10 minutes and the session's last. Every answer /events gives stays the same.
+THIN_SLOT = 600
+THIN_EVERY = 3600               # seconds between two looks for a month that is over (the first look is at start)
+THIN_STATE = os.path.join(DATA, "bagboard-journal-thinned.json")    # {"version": 1, "files": {name: {size, mtime}}}
+THIN_LOCK = threading.Lock()
+JOURNAL_HEAD = re.compile(rb'^\{"read": ([^,]*), "session": ("(?:[^"\\]|\\.)*"), "seq": \d+, '
+                          rb'"type": "([a-z][a-z0-9_]*)", "char": ("(?:[^"\\]|\\.)*"|null), "at": ([^,}]*)')
+
+
+def finite(raw):
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def reading_slot(line, units):
+    """For a journal line that is a reading of one of units: ((session, type, character), its slot); None for every
+    other line (events, edits, session control, facts, a line it cannot read, a reading without a time). Only the
+    head of the line is read where it has the helper's layout: a reading's data can be 70 KB."""
+    head = JOURNAL_HEAD.match(line)
+    if head:
+        if head.group(3).decode("ascii") not in units:
+            return None
+        try:
+            unit = (json.loads(head.group(2)), head.group(3).decode("ascii"), json.loads(head.group(4)))
+        except ValueError:
+            return None
+        at = finite(head.group(5))
+        at = at if at is not None else finite(head.group(1))
+    else:
+        known = JOURNAL_TYPE.match(line)
+        if known and known.group(1).decode("ascii") not in units:
+            return None
+        try:
+            entry = json.loads(line.decode("utf-8"))
+        except ValueError:
+            return None
+        if not isinstance(entry, dict) or entry.get("type") not in units:
+            return None
+        unit = (entry.get("session"), entry["type"], entry.get("char"))
+        at = entry.get("at") if is_number(entry.get("at")) else entry.get("read")
+        at = at if is_number(at) and math.isfinite(at) else None
+    if at is None:
+        return None
+    return json.dumps(unit, ensure_ascii=False), int(at // THIN_SLOT)
+
+
+def thin_journal_file(path):
+    """Thins one journal file: (lines before, lines after). The file is rewritten next to it and then put in its
+    place, only when a line goes; a failure raises OSError and leaves the file as it was. A thinned file has one
+    reading per unit and slot left, so thinning it again drops nothing."""
+    units = {kind for kind, k in KINDS.items() if isinstance(k, UnitKind)}
+    last, readings, total = {}, set(), 0
+    with open(path, "rb") as f:
+        for index, line in enumerate(f):
+            total += 1
+            found = reading_slot(line.rstrip(b"\r\n"), units)
+            if found:
+                last[found] = index
+                readings.add(index)
+    drop = readings - set(last.values())
+    if not drop:
+        return total, total
+    temp = path + ".thinning"
+    try:
+        with open(path, "rb") as f, open(temp, "wb") as out:
+            for index, line in enumerate(f):
+                if index not in drop:
+                    out.write(line)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, path)
+    except OSError:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+    return total, total - len(drop)
+
+
+def thin_journals(now=None):
+    """Thins the journal of every month before the current one (local time, as journal_file() names them) that was
+    not thinned yet or changed since. The current month is never touched. A failure is printed and tried again at
+    the next look."""
+    current = os.path.basename(journal_file(time.time() if now is None else now))
+    with THIN_LOCK:
+        try:
+            with open(THIN_STATE, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = None
+        files = state.get("files") if isinstance(state, dict) and state.get("version") == 1 else None
+        files = files if isinstance(files, dict) else {}
+        try:
+            names = sorted(n for n in os.listdir(DATA) if JOURNAL_FILES.match(n) and n < current)
+        except OSError:
+            return
+        changed = False
+        for name in names:
+            path = os.path.join(DATA, name)
+            try:
+                info = os.stat(path)
+                if files.get(name) == {"size": info.st_size, "mtime": info.st_mtime_ns}:
+                    continue
+                before, after = thin_journal_file(path)
+                info = os.stat(path)
+            except OSError as error:
+                print("Could not thin the journal %s: %s" % (name, error))
+                continue
+            if after < before:
+                print("Journal %s thinned: %d of %d lines kept." % (name, after, before))
+            files[name] = {"size": info.st_size, "mtime": info.st_mtime_ns}
+            changed = True
+        if changed:
+            try:
+                write_json(THIN_STATE, {"version": 1, "files": files})
+            except OSError as error:
+                print("Could not note the thinned journal: %s" % error)
+
+
+def watch_journal():
+    """Thins a month's journal once the month is over (looks every hour)."""
+    while True:
+        time.sleep(THIN_EVERY)
+        try:
+            thin_journals()
+        except Exception as error:      # the thread must survive whatever a damaged file can throw
+            print("Could not thin the journal: %s" % error)
+
+
 def main():
     apply_config()
     if "--install" in sys.argv:
@@ -3002,7 +3138,12 @@ def main():
         STREAM.poll()               # the whole log, before the first request is answered
     except Exception as error:
         print("Could not read the game's log: %s" % error)
+    try:
+        thin_journals()             # a month that is over, before /events is answered
+    except Exception as error:
+        print("Could not thin the journal: %s" % error)
     threading.Thread(target=watch_for_updates, daemon=True).start()
+    threading.Thread(target=watch_journal, daemon=True).start()
     threading.Thread(target=watch_game, daemon=True).start()
     threading.Thread(target=watch_stream, daemon=True).start()
     installed = write_lua(load_notes())
