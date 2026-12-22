@@ -2833,6 +2833,10 @@ class NowContext:
         """The newest of the character's events for which has(data) is true, or None."""
         return next((e for e in reversed(self.events) if has(e["data"])), None)
 
+    def newest_of(self, types):
+        """The newest of the character's events of one of these types, or None."""
+        return next((e for e in reversed(self.events) if e.get("type") in types), None)
+
     def char_table(self):
         chars = self.db.get("chars") if isinstance(self.db, dict) else None
         char = chars.get(self.char) if isinstance(chars, dict) else None
@@ -2863,8 +2867,15 @@ def now_place(ctx):
 
 
 def now_flight(ctx):
-    """flight: none yet (the flight events come with their own part)."""
-    return {"flight": None}
+    """flight: while the character is on a flight, {from, to, cost, at, session} of its take-off (the flight event),
+    else None: on a flight is when its newest flight event comes after its newest land event. A /reload in the
+    air keeps it on (the new session's land closes the earlier session's flight)."""
+    last = ctx.newest_of(("flight", "land"))
+    if not last or last.get("type") != "flight":
+        return {"flight": None}
+    data = last["data"]
+    return {"flight": {"from": data.get("from"), "to": data.get("to"), "cost": data.get("cost"),
+                       "at": last.get("at"), "session": last.get("session")}}
 
 
 def now_character(ctx):

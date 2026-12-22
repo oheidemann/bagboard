@@ -85,7 +85,9 @@ for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "P
   "QUEST_LOG_UPDATE", "SKILL_LINES_CHANGED", "TRADE_SKILL_SHOW", "TRADE_SKILL_LIST_UPDATE", "NEW_RECIPE_LEARNED",
   "GET_ITEM_INFO_RECEIVED", "PLAYER_MONEY", "PLAYER_LEVEL_UP", "PLAYER_EQUIPMENT_CHANGED", "PLAYER_TALENT_UPDATE",
   "CHARACTER_POINTS_CHANGED", "TRAIT_CONFIG_UPDATED", "ACTIVE_TALENT_GROUP_CHANGED",
-  "ZONE_CHANGED", "ZONE_CHANGED_INDOORS", "ZONE_CHANGED_NEW_AREA" }) do KNOWN_EVENTS[e] = 1 end
+  "ZONE_CHANGED", "ZONE_CHANGED_INDOORS", "ZONE_CHANGED_NEW_AREA",
+  "TAXIMAP_OPENED", "TAXIMAP_CLOSED", "PLAYER_CONTROL_LOST", "PLAYER_CONTROL_GAINED", "HEARTHSTONE_BOUND",
+  "PLAYER_DEAD", "PLAYER_ALIVE", "PLAYER_UNGHOST" }) do KNOWN_EVENTS[e] = 1 end
 -- Loot windows, casts and kills (Game.loot_window(), cast(), kill()), and the chat lines of others' loot.
 for _, e in ipairs({ "LOOT_READY", "LOOT_OPENED", "LOOT_SLOT_CLEARED", "LOOT_CLOSED", "UNIT_SPELLCAST_SENT",
   "PARTY_KILL", "UNIT_DIED", "CHAT_MSG_LOOT", "CHAT_MSG_MONEY", "CHAT_MSG_CURRENCY" }) do KNOWN_EVENTS[e] = 1 end
@@ -190,6 +192,44 @@ function GetSubZoneText() return PLACE.subzone end
 function GetMinimapZoneText() return PLACE.subzone ~= "" and PLACE.subzone or PLACE.zone end
 function IsInInstance() if PLACE.instance then return true, PLACE.instance end return false, "none" end
 function UnitOnTaxi(unit) return unit == "player" and PLACE.taxi or false end
+-- The flight master's taxi map: TAXI.nodes, one per slot ({name, type ("CURRENT", "REACHABLE", ...), cost in copper,
+-- routes: hops}); the slot functions answer only while it is open (TAXI.open). TakeTaxiNode() takes off a moment
+-- later (a hook on it still reads the map): the map closes and the character is on a taxi until Game.land().
+-- TaxiRequestEarlyLanding() only asks.
+TAXI = { open = false, early = false, nodes = {
+  { name = "Orgrimmar, Durotar", type = "CURRENT", cost = 0, routes = 0 },
+  { name = "Das Wegekreuz, Brachland", type = "REACHABLE", cost = 50, routes = 1 },
+  { name = "Camp Mojache, Feralas", type = "REACHABLE", cost = 1820, routes = 3 },
+} }
+local function taxiNode(i) return TAXI.open and TAXI.nodes[i] or nil end
+function NumTaxiNodes() return TAXI.open and #TAXI.nodes or 0 end
+function TaxiNodeName(i) local n = taxiNode(i); return n and n.name or "INVALID" end
+function TaxiNodeCost(i) local n = taxiNode(i); return n and n.cost or 0 end
+function TaxiNodeGetType(i) local n = taxiNode(i); return n and n.type or "NONE" end
+function GetNumRoutes(i) local n = taxiNode(i); return n and n.routes or 0 end
+function TakeTaxiNode(i)
+  local n = taxiNode(i)
+  if not n or n.type ~= "REACHABLE" then return end
+  C_Timer.After(0.2, function()
+    TAXI.open, PLACE.taxi = false, true
+    fire("TAXIMAP_CLOSED")
+    fire("PLAYER_CONTROL_LOST")
+  end)
+end
+function TaxiRequestEarlyLanding() if PLACE.taxi then TAXI.early = true end end
+-- The hearthstone's inn (GetBindLocation) and death: DEATH.dead (a body on the ground), DEATH.ghost (released),
+-- DEATH.corpse ({map, x, y}, from 0 to 1), which C_DeathInfo answers for its map while dead or a ghost.
+BIND = "Tal der Prüfungen"
+function GetBindLocation() return BIND end
+DEATH = { dead = false, ghost = false, corpse = nil }
+function UnitIsDead(unit) return unit == "player" and DEATH.dead end
+function UnitIsGhost(unit) return unit == "player" and DEATH.ghost end
+function UnitIsDeadOrGhost(unit) return unit == "player" and (DEATH.dead or DEATH.ghost) end
+C_DeathInfo = { GetCorpseMapPosition = function(map)
+  local c = DEATH.corpse
+  if not c or not (DEATH.dead or DEATH.ghost) or c.map ~= map then return nil end
+  return { GetXY = function() return c.x, c.y end }
+end }
 
 -- GUIDs: the player's (UNIT_GUIDS.player), the names the client gives for GUIDs (GUID_NAMES; a value may be SECRET),
 -- and the item IDs of container items (ITEM_GUIDS).
@@ -962,8 +1002,9 @@ class Game:
             open(self.log_path, "wb").close()
         self.login()
 
-    def login(self):
-        """Loads the addon and the saved file into a new UI and logs in (ADDON_LOADED, PLAYER_LOGIN)."""
+    def login(self, place=None):
+        """Loads the addon and the saved file into a new UI and logs in (ADDON_LOADED, PLAYER_LOGIN). place: fields
+        of PLACE the new UI finds (as go() takes them; the world is the default one otherwise)."""
         if self.lua:
             self._end()
         lua = lua51.LuaRuntime(unpack_returned_tuples=True)
@@ -975,6 +1016,8 @@ class Game:
         g = lua.globals()
         g.NOW, g.BOOT, g.ECHO = self._now, self._boot, self.echo
         g.CHAR.name, g.CHAR.realm = self.name, self.realm
+        for key, value in (place or {}).items():
+            g.PLACE[key] = value
         lua.execute("math.randomseed(%d)" % (self._seed * 7919 + int(self._now)))
         fields, files = toc(self.addon_dir)
         for key, value in fields.items():
@@ -1014,10 +1057,10 @@ class Game:
         load = lua.eval("function(src, name, ns) return assert(loadstring(src, name))('BagBoard', ns) end")
         load(source, os.path.basename(path), namespace)
 
-    def reload(self):
-        """/reload: PLAYER_LOGOUT, the client writes the saved file, the UI loads again."""
+    def reload(self, place=None):
+        """/reload: PLAYER_LOGOUT, the client writes the saved file, the UI loads again (place: as for login())."""
         self.logout()
-        self.login()
+        self.login(place)
 
     def logout(self):
         """Logout or quitting: PLAYER_LOGOUT, then the client writes the saved file. Pending timers never run."""
@@ -1102,6 +1145,46 @@ class Game:
         g.SetSendMailCOD(cod)
         g.SendMail(to, subject, "")
 
+    def open_taxi(self):
+        """The flight master's taxi map opens (TAXI.nodes)."""
+        self.run("TAXI.open = true; fire('TAXIMAP_OPENED', 1)")
+
+    def take_taxi(self, slot):
+        """The player clicks a destination on the open taxi map: TakeTaxiNode(slot), as the client's taxi UI calls it."""
+        self._live().globals().TakeTaxiNode(slot)
+
+    def land(self, control=True, **place):
+        """The flight ends where place says (fields of PLACE); no zone event. control: the client then fires
+        PLAYER_CONTROL_GAINED (whether Forever does is unproven)."""
+        self.go(event=None, taxi=False, **place)
+        self.run("TAXI.early = false")
+        if control:
+            self.fire("PLAYER_CONTROL_GAINED")
+
+    def bind(self, inn):
+        """The innkeeper binds the hearthstone to inn: HEARTHSTONE_BOUND."""
+        self._live().globals().BIND = inn
+        self.fire("HEARTHSTONE_BOUND")
+
+    def die(self):
+        """The character dies where it stands: its corpse lies there (PLAYER_DEAD)."""
+        self.run("DEATH.dead, DEATH.ghost = true, false; DEATH.corpse = { map = PLACE.map, x = PLACE.x, y = PLACE.y }")
+        self.fire("PLAYER_DEAD")
+
+    def release(self, **place):
+        """Releases the spirit: a ghost at the graveyard (place), PLAYER_ALIVE as the client fires it then, and
+        ZONE_CHANGED for the new place."""
+        self.run("DEATH.dead, DEATH.ghost = false, true")
+        self.go(event=None, **place)
+        self.fire("PLAYER_ALIVE")
+        self.fire("ZONE_CHANGED")
+
+    def revive(self, **place):
+        """Back in the body (at the corpse, place): PLAYER_UNGHOST after a release, else PLAYER_ALIVE (resurrected)."""
+        ghost = self.eval("DEATH.ghost")
+        self.run("DEATH.dead, DEATH.ghost, DEATH.corpse = false, false, nil")
+        self.go(event=None, **place)
+        self.fire("PLAYER_UNGHOST" if ghost else "PLAYER_ALIVE")
     def loot_window(self, slots, fishing=False, from_item=False, autoloot=True):
         """The player's own loot window opens, is looted and closes (LOOT_READY, with autoloot every slot taken at
         once, LOOT_OPENED, LOOT_SLOT_CLEARED, LOOT_CLOSED). slots: {"item": id, "n": count} or {"money": copper}
