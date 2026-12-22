@@ -1823,6 +1823,7 @@ class Stream:
         self.store = self.load()
         self.journaled = self.journaled_since_save()    # (session, seq) in the journal but not in the store
         self.events_journaled = None            # (session, seq) of every event in the journal; read when first needed
+        self.logged = set()                     # the sessions with lines in the log as it is now (since its start)
 
     @staticmethod
     def load():
@@ -1911,6 +1912,12 @@ class Stream:
         """A copy of the sessions the store keeps: {session: {char, seq, read, at, start, end, ...}}."""
         with self.state_lock:
             return json.loads(json.dumps(self.store["sessions"]))
+
+    def in_log(self):
+        """The sessions with lines in the log since its last start (a game start empties it): only those can still
+        be playing. Known once the helper has read the log; a session of an earlier game start is not among them."""
+        with self.state_lock:
+            return set(self.logged)
 
     def latest(self):
         """(generation, {key: entry}): the newest observation per unit and fact; entries are never changed in place."""
@@ -2050,12 +2057,15 @@ class Stream:
             lines, before, restarted = self.read_lines()
             if restarted:
                 self.parts.clear()
+            pieces = [p for p in map(self.parse, lines) if p]
+            with self.state_lock:
+                self.logged = (set() if restarted else self.logged) | {p[0] for p in pieces}
             now = time.time()
             with self.state_lock:
                 sessions = json.loads(json.dumps(self.store["sessions"]))     # changed only once all is taken over
                 latest = dict(self.store["latest"])
             fresh, newer = [], {}
-            for piece in filter(None, map(self.parse, lines)):
+            for piece in pieces:
                 known = sessions.get(piece[0])
                 if known and piece[1] <= known.get("seq", 0):
                     continue
@@ -2826,10 +2836,10 @@ def query_events(query):
 class NowContext:
     """What the parts of GET /now (NOW_PARTS) work from: char, the character's key; events, its events, oldest
     first; db, the merged game data (BagBoardDB as parse_saved() reads it, or None); sessions, the store's sessions
-    of the character."""
+    of the character; in_log, the sessions with lines in the log as it is now (Stream.in_log())."""
 
-    def __init__(self, char, events, db, sessions):
-        self.char, self.events, self.db, self.sessions = char, events, db, sessions
+    def __init__(self, char, events, db, sessions, in_log=frozenset()):
+        self.char, self.events, self.db, self.sessions, self.in_log = char, events, db, sessions, in_log
 
     def newest(self, has):
         """The newest of the character's events for which has(data) is true, or None."""
@@ -2846,12 +2856,13 @@ class NowContext:
 
 
 def now_session(ctx):
-    """live: the character's newest session has not ended (as far as the stream knows; after a crash it stays
-    open until the next session); session: that session; last: when its last record was read and its at."""
+    """live: the character's newest session has not ended and is still in the log, which starts over at every game
+    start (after a crash the session stays live until then: nothing tells the helper earlier); session: that
+    session; last: when its last record was read and its at."""
     if not ctx.sessions:
         return {"live": False, "session": None, "last": None}
     name, session = max(ctx.sessions.items(), key=lambda kv: stamp_order({"at": 0, "session": kv[0]}))
-    return {"live": session.get("end") is None, "session": name,
+    return {"live": session.get("end") is None and name in ctx.in_log, "session": name,
             "last": {"at": session.get("at"), "read": session.get("read")}}
 
 
@@ -2910,7 +2921,7 @@ def query_now(query):
     if char is None:
         char = (STREAM.state() if STREAM else {}).get("char") or (db.get("lastChar") if isinstance(db, dict) else None)
     sessions = {k: v for k, v in (STREAM.sessions() if STREAM else {}).items() if v.get("char") == char}
-    ctx = NowContext(char, select_events(EVENTS.all(), char=char), db, sessions)
+    ctx = NowContext(char, select_events(EVENTS.all(), char=char), db, sessions, STREAM.in_log() if STREAM else set())
     if not (ctx.events or ctx.sessions or ctx.char_table()):
         return None
     answer = {"char": char}

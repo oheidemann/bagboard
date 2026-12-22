@@ -265,6 +265,27 @@ class Now(EventTest):
             helper.get("/now?char=Nobody")
         self.assertEqual(caught.exception.code, 404)
 
+    def test_a_character_whose_game_crashed_is_live_no_longer_once_the_game_starts_again(self):
+        helper = self.start_helper()
+        self.game.start()
+        self.game.run(NO_PRICES)
+        self.game.advance(40)
+        self.game.go(**ORGRIMMAR)
+        self.game.advance(301)
+        helper.wait_for(lambda: len(self.events(helper)) == 2)
+        mine = "/now?char=" + KEY.replace(" ", "%20")
+        self.assertTrue(helper.get(mine)["live"])
+        self.game.crash()                           # no end record: as far as the log says, still playing
+        self.assertTrue(helper.get(mine)["live"])
+        other = self.new_game(account="TWO", name="Mortelle", now=self.game.now + 120)
+        other.start()                               # the game starts again (the log starts over), with another character
+        other.run(NO_PRICES)
+        other.advance(40)
+        helper.wait_for(lambda: helper.get("/now")["char"] == OTHER)
+        now = helper.get(mine)
+        self.assertEqual((now["live"], now["place"]["subzone"]), (False, "Tal der Stärke"))
+        self.assertTrue(helper.get("/now")["live"])
+
 
 
 class InGame(EventTest):

@@ -231,7 +231,7 @@ a new part):
 | Field | What |
 |---|---|
 | `char` | the character's key |
-| `live` | its newest session has not ended (after a crash it stays open until the next session) |
+| `live` | its newest session has not ended and still has lines in the log, which starts over at every game start (`Stream.in_log()`): after a crash it stays live until the game starts again, since nothing tells the helper earlier |
 | `session`, `last` | that session; `last`: `{at, read}` of its last record |
 | `place` | `{zone, subzone, instance, map, x, y, at, event}` from its newest event naming a zone (`map`, `x`, `y` null where that event had no place) |
 | `position` | `{map, x, y, at, event}` from its newest event with a place |
