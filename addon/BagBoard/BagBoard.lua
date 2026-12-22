@@ -2043,6 +2043,77 @@ local function noteWritCustomer()
   DB.writCustomers[questID] = entry
 end
 
+---------------------------------------------------------------------------
+-- Crafting and mail: the events craft, mailsent and mailtaken (docs/stream.md, "Records")
+---------------------------------------------------------------------------
+
+-- A craft is a player's cast of a recipe spell (UNIT_SPELLCAST_SUCCEEDED) with what the client says it made
+-- (TRADE_SKILL_ITEM_CRAFTED_RESULT, which can come before or after the cast, or not at all). The two wait
+-- CRAFT_PAIR seconds for each other; a cast without a result counts the recipe's own product, a result without a
+-- cast is a craft of an unknown recipe.
+local CRAFT_PAIR = 2
+local craftCasts, craftResults = {}, {}       -- casts waiting for their result, results waiting for their cast
+
+local function isRecipe(spellID)
+  local info = try(C_TradeSkillUI and C_TradeSkillUI.GetRecipeInfo, spellID)
+  if type(info) == "table" then return true end
+  for _, prof in pairs(C and type(C.recipes) == "table" and C.recipes or {}) do
+    for _, r in ipairs(type(prof) == "table" and type(prof.list) == "table" and prof.list or {}) do
+      if type(r) == "table" and r.id == spellID then return true end
+    end
+  end
+  return false
+end
+
+-- The recipe's product and, where one go always makes the same number, that number.
+local function recipeOutput(spellID)
+  local s = try(C_TradeSkillUI and C_TradeSkillUI.GetRecipeSchematic, spellID, false)
+  if type(s) ~= "table" then return nil end
+  local item, low, high = plain(s.outputItemID), plain(s.quantityMin), plain(s.quantityMax)
+  if type(item) ~= "number" or item <= 0 then return nil end
+  return item, type(low) == "number" and low == high and low > 0 and low or 1
+end
+
+local function recordCraft(c)
+  local fields = { recipe = c.recipe, at = c.at }
+  if c.result then
+    fields.item, fields.count, fields.enchant = c.result.item, c.result.count, c.result.enchant
+  end
+  if c.recipe and not fields.item and not fields.enchant then fields.item, fields.count = recipeOutput(c.recipe) end
+  if fields.item and not fields.count then fields.count = 1 end
+  recordEvent("craft", fields)
+end
+
+local function dropWaiting(list, entry)
+  for i, x in ipairs(list) do if x == entry then table.remove(list, i); return true end end
+  return false
+end
+
+local function onCastSucceeded(unit, _, spellID)
+  if unit ~= "player" then return end
+  spellID = plain(spellID)
+  if type(spellID) ~= "number" or not isRecipe(spellID) then return end
+  local c = { recipe = spellID, at = time(), result = table.remove(craftResults, 1) }
+  if c.result then recordCraft(c); return end
+  craftCasts[#craftCasts + 1] = c
+  C_Timer.After(CRAFT_PAIR, function() if dropWaiting(craftCasts, c) then pcall(recordCraft, c) end end)
+end
+
+local function onCraftResult(data)
+  if type(data) ~= "table" then return end
+  local item, count = plain(data.itemID), plain(data.quantity)
+  local r = { item = type(item) == "number" and item > 0 and item or nil,
+              count = type(count) == "number" and count > 0 and count or nil,
+              enchant = plain(data.isEnchant) == true or nil }
+  local c = table.remove(craftCasts, 1)
+  if c then c.result = r; recordCraft(c); return end
+  craftResults[#craftResults + 1] = r
+  local at = time()
+  C_Timer.After(CRAFT_PAIR, function()
+    if dropWaiting(craftResults, r) then pcall(recordCraft, { at = at, result = r }) end
+  end)
+end
+
 local handlers = {}
 
 function handlers.ADDON_LOADED(name)
@@ -2142,6 +2213,9 @@ function handlers.TRADE_SKILL_LIST_UPDATE() requestRecipeScan() end
 function handlers.NEW_RECIPE_LEARNED() requestRecipeScan() end
 function handlers.QUEST_PROGRESS() pcall(noteWritCustomer) end
 function handlers.QUEST_COMPLETE() pcall(noteWritCustomer) end
+-- Crafting and mail (events)
+function handlers.UNIT_SPELLCAST_SUCCEEDED(...) pcall(onCastSucceeded, ...) end
+function handlers.TRADE_SKILL_ITEM_CRAFTED_RESULT(data) pcall(onCraftResult, data) end
 
 for _, event in ipairs({
   "BAG_UPDATE_DELAYED", "PLAYERBANKSLOTS_CHANGED", "BANK_TABS_CHANGED", "QUEST_LOG_UPDATE",
