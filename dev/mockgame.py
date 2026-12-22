@@ -89,6 +89,8 @@ for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "P
 -- Loot windows, casts and kills (Game.loot_window(), cast(), kill()), and the chat lines of others' loot.
 for _, e in ipairs({ "LOOT_READY", "LOOT_OPENED", "LOOT_SLOT_CLEARED", "LOOT_CLOSED", "UNIT_SPELLCAST_SENT",
   "PARTY_KILL", "UNIT_DIED", "CHAT_MSG_LOOT", "CHAT_MSG_MONEY", "CHAT_MSG_CURRENCY" }) do KNOWN_EVENTS[e] = 1 end
+for _, e in ipairs({ "QUEST_ACCEPTED", "QUEST_TURNED_IN", "QUEST_REMOVED", "QUEST_FINISHED", "PLAYER_LEVEL_CHANGED",
+  "UPDATE_FACTION", "FACTION_STANDING_CHANGED", "CURRENCY_DISPLAY_UPDATE" }) do KNOWN_EVENTS[e] = 1 end
 CHAR = { name = "Olpheer", realm = "Heathbloke" }
 META = {}
 C_AddOns = { GetAddOnMetadata = function(addon, field) if addon == "BagBoard" then return META[field] end end }
@@ -133,7 +135,11 @@ function hooksecurefunc(name, fn, post)
   if type(name) == "table" then        -- hooksecurefunc(table, "method", fn)
     local t, m, orig = name, fn, name[fn]
     t[m] = function(...) local r = { orig(...) }; post(...); return unpack(r) end
-  elseif name == "HandleModifiedItemClick" then MODHOOKS[#MODHOOKS+1] = fn end
+  elseif name == "HandleModifiedItemClick" then MODHOOKS[#MODHOOKS+1] = fn
+  elseif type(_G[name]) == "function" then      -- hooksecurefunc("Global", fn): fn runs after the global
+    local orig = _G[name]
+    _G[name] = function(...) local r = { orig(...) }; fn(...); return unpack(r) end
+  end
 end
 function MODCLICK(link) MODHOOKS[#MODHOOKS](link) end
 -- Merchant: a buyback list that holds at most 12 sold items, and the confirm dialog.
@@ -150,7 +156,8 @@ function GetRealmName() return CHAR.realm end
 function UnitClass() return "Schamane", "SHAMAN", 7 end
 function UnitRace() return "Tauren", "Tauren", 6 end
 function UnitFactionGroup() return "Horde" end
-function UnitLevel() return 26 end
+LEVEL = 26
+function UnitLevel() return LEVEL end
 function GetLocale() return "deDE" end
 function GetMoney() return 184523 end
 function InCombatLockdown() return false end
@@ -287,11 +294,13 @@ C_QuestLog = {
     return {}
   end,
 }
-function GetNumSkillLines() return 7 end
+-- {name, header, rank, max, skill line ID}; skillUp() in PROGRESS changes them
+SKILLS = { {"Berufe", true}, {"Alchemie", false, 166, 225, 171}, {"Kräuterkunde", false, 142, 150, 182},
+  {"Sekundäre Fertigkeiten", true}, {"Kochkunst", false, 170, 225, 185}, {"Angeln", false, 214, 225, 356},
+  {"Erste Hilfe", false, 139, 150, 129} }
+function GetNumSkillLines() return #SKILLS end
 function GetSkillLineInfo(i)
-  local t = { {"Berufe", true}, {"Alchemie", false, 166, 225}, {"Kräuterkunde", false, 142, 150}, {"Sekundäre Fertigkeiten", true},
-    {"Kochkunst", false, 170, 225}, {"Angeln", false, 214, 225}, {"Erste Hilfe", false, 139, 150} }
-  local s = t[i]; return s[1], s[2], nil, s[3], 0, 0, s[4]
+  local s = SKILLS[i]; return s[1], s[2], nil, s[3], 0, 0, s[4]
 end
 
 QUESTS = {
@@ -394,6 +403,121 @@ C_Map = C_Map or {}
 C_Map.GetAreaInfo = function(id) return ({ [14] = "Durotar" })[id] end
 '''
 
+# Quests, reputation, skills and currencies, and the player's ways to change them (ticket 06):
+#   acceptQuest(id)                     QUEST_ACCEPTED(id)
+#   offerReward({id, title, xp, money, choices = {{item, n}}, rewards = {{item, n}}, currencies = {{id, n}}})
+#                                       the reward panel opens (QUEST_COMPLETE); GetQuestReward(choice) hands it in
+#   levelUp()                           PLAYER_LEVEL_UP and PLAYER_LEVEL_CHANGED
+#   gainRep(factionID, amount)          UPDATE_FACTION (and FACTION_STANDING_CHANGED with alsoStanding)
+#   skillUp(name, rank, max)            SKILL_LINES_CHANGED
+#   gainCurrency(id, n)                 CURRENCY_DISPLAY_UPDATE(id, quantity, n)
+PROGRESS = r'''
+function acceptQuest(id) LOG[id] = true; fire("QUEST_ACCEPTED", id); fire("QUEST_LOG_UPDATE") end
+OFFER = nil
+function offerReward(offer) OFFER = offer; fire("QUEST_COMPLETE") end
+local function offered(kind) return OFFER and OFFER[kind] or {} end
+function GetQuestID() return OFFER and OFFER.id or 0 end
+function GetTitleText() return OFFER and OFFER.title or "" end
+function GetNumQuestChoices() return #offered("choices") end
+function GetNumQuestRewards() return #offered("rewards") end
+function GetNumQuestItems() return 0 end
+function GetQuestItemInfo(kind, i)
+  local list = kind == "choice" and offered("choices") or kind == "reward" and offered("rewards") or {}
+  local x = list[i]; if not x then return nil end
+  local item = ITEMS[x[1]]
+  return item and item[1] or ("Item " .. x[1]), 134000, x[2], item and item[2] or 1, true, x[1]
+end
+function GetQuestItemLink(kind, i)
+  local list = kind == "choice" and offered("choices") or kind == "reward" and offered("rewards") or {}
+  return list[i] and ("|cffffffff|Hitem:" .. list[i][1] .. "::::|h[Item]|h|r")
+end
+function GetRewardMoney() return OFFER and OFFER.money or 0 end
+function GetRewardXP() return OFFER and OFFER.xp or 0 end
+function GetNumRewardCurrencies() return #offered("currencies") end
+C_QuestOffer = { GetQuestRewardCurrencyInfo = function(kind, i)
+  local c = kind == "reward" and offered("currencies")[i]
+  if c then return { currencyID = c[1], baseRewardAmount = c[2], totalRewardAmount = c[2] } end
+end }
+-- The client's: asks the server to hand the quest in; a moment later it answers with QUEST_TURNED_IN, the
+-- currencies arrive and the frame closes.
+function GetQuestReward(choice)
+  local o = OFFER; if not o then return end
+  C_Timer.After(0.2, function()
+    LOG[o.id] = nil
+    fire("QUEST_TURNED_IN", o.id, o.xp or 0, o.money or 0)
+    fire("QUEST_REMOVED", o.id, false)
+    for _, c in ipairs(o.currencies or {}) do gainCurrency(c[1], c[2]) end
+    OFFER = nil
+    fire("QUEST_FINISHED")
+  end)
+end
+
+function levelUp() LEVEL = LEVEL + 1; fire("PLAYER_LEVEL_UP", LEVEL, 30, 20, 1, 0, 1, 1, 1, 1, 1); fire("PLAYER_LEVEL_CHANGED", LEVEL - 1, LEVEL, true) end
+
+-- Factions, absolute standing; the reaction (1 Hated .. 8 Exalted) follows from the thresholds.
+REACTIONS = { -42000, -6000, -3000, 0, 3000, 9000, 21000, 42000, 43000 }
+FACTIONS = {
+  { name = "Horde", isHeader = true, factionID = 1 },
+  { factionID = 530, name = "Dunkelspeertrolle", standing = 4200 },
+  { factionID = 76, name = "Orgrimmar", standing = 9500 },
+  { name = "Forever", isHeader = true, factionID = 2 },
+  { factionID = 2587, name = "Versorgung und Logistik Durotar", standing = 8275 },
+}
+local function factionData(f)
+  if f.isHeader then return { factionID = f.factionID, name = f.name, isHeader = true } end
+  local reaction = 1
+  for r = 1, 8 do if f.standing >= REACTIONS[r] then reaction = r end end
+  return { factionID = f.factionID, name = f.name, reaction = reaction, currentStanding = f.standing,
+    currentReactionThreshold = REACTIONS[reaction], nextReactionThreshold = REACTIONS[reaction + 1], isHeader = false }
+end
+C_Reputation = {
+  GetNumFactions = function() return #FACTIONS end,
+  GetFactionDataByIndex = function(i) return FACTIONS[i] and factionData(FACTIONS[i]) end,
+  GetFactionDataByID = function(id) for _, f in ipairs(FACTIONS) do if f.factionID == id then return factionData(f) end end end,
+}
+function gainRep(id, amount, alsoStanding)
+  for _, f in ipairs(FACTIONS) do
+    if f.factionID == id then
+      f.standing = f.standing + amount
+      fire("UPDATE_FACTION")
+      if alsoStanding then fire("FACTION_STANDING_CHANGED", id, factionData(f).reaction) end
+    end
+  end
+end
+FACTION_STANDING_LABEL1, FACTION_STANDING_LABEL4, FACTION_STANDING_LABEL5, FACTION_STANDING_LABEL6 =
+  "Hasserfüllt", "Neutral", "Freundlich", "Wohlwollend"
+
+-- The skills as C_SkillInfo gives them (the same SKILLS as the legacy functions).
+C_SkillInfo = {
+  GetNumSkillLines = function() return #SKILLS end,
+  GetSkillLineInfo = function(i)
+    local s = SKILLS[i]; if not s then return nil end
+    return { name = s[1], isHeader = s[2], rank = s[3] or 0, maxRank = s[4] or 0, skillID = s[5] or 0 }
+  end,
+}
+function skillUp(name, rank, max)
+  local found
+  for _, s in ipairs(SKILLS) do if s[1] == name then s[3], s[4] = rank, max or s[4]; found = true end end
+  if not found then SKILLS[#SKILLS + 1] = { name, false, rank, max or 75, ({ Schneiderei = 197 })[name] } end
+  fire("SKILL_LINES_CHANGED")
+end
+
+CURRENCIES = { [3402] = { name = "Händlergunst", quantity = 120 }, [1] = { name = "Ehrenpunkte", quantity = 0 } }
+C_CurrencyInfo = {
+  GetCurrencyInfo = function(id) local c = CURRENCIES[id]
+    if c then return { name = c.name, quantity = c.quantity, currencyID = id, isHeader = false } end end,
+  GetCurrencyListSize = function() return 2 end,
+  GetCurrencyListInfo = function(i) local id = ({ 3402, 1 })[i]
+    if id then return { name = CURRENCIES[id].name, quantity = CURRENCIES[id].quantity, isHeader = false } end end,
+  GetCurrencyListLink = function(i) local id = ({ 3402, 1 })[i]; return id and ("|cffffffff|Hcurrency:" .. id .. "|h[x]|h|r") end,
+  GetCurrencyIDFromLink = function(link) return tonumber(link:match("currency:(%d+)")) end,
+}
+function gainCurrency(id, n)
+  local c = CURRENCIES[id]; c.quantity = c.quantity + n
+  fire("CURRENCY_DISPLAY_UPDATE", id, c.quantity, n, 0)
+end
+'''
+
 _seeds = [0]
 
 
@@ -455,6 +579,7 @@ class Game:
         lua = lua51.LuaRuntime(unpack_returned_tuples=True)
         lua.execute(CLIENT)
         lua.execute(WORLD)
+        lua.execute(PROGRESS)
         g = lua.globals()
         g.NOW, g.BOOT, g.ECHO = self._now, self._boot, self.echo
         g.CHAR.name, g.CHAR.realm = self.name, self.realm
