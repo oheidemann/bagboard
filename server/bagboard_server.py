@@ -170,6 +170,11 @@ def is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def finite_number(value):
+    """The value if it is a finite number (not a bool, not inf or nan), else None."""
+    return value if is_number(value) and math.isfinite(value) else None
+
+
 def write_json(path, data, **options):
     """Writes JSON next to path first and then puts it in place, so that a reader never sees half a file."""
     temp = path + ".tmp"
@@ -850,11 +855,17 @@ class GameState:
         self.body = '{"version": %s, "db": %s}' % (json.dumps(self.version), body)
 
 
-def page_shape(value):
-    if isinstance(value, ListTable):
-        return [page_shape(value[i]) for i in range(1, len(value) + 1)]
+def page_shape(value, stream=False):
+    """A value as parse_saved() reads it, as plain JSON data: a table of list entries only (ListTable) a list, any
+    other table an object; so the page's own parser gives it. With stream, in the shape the addon's toJSON() gives
+    the same table in the stream (an event from the snapshot, snapshot_event()): an empty table an object, keys as
+    text in sorted order."""
+    if isinstance(value, ListTable) and (value or not stream):
+        return [page_shape(value[i], stream) for i in range(1, len(value) + 1)]
     if isinstance(value, dict):
-        return {key: page_shape(v) for key, v in value.items()}
+        if not stream:
+            return {key: page_shape(v) for key, v in value.items()}
+        return {str(k): page_shape(v, True) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
     return value
 
 
@@ -1573,7 +1584,11 @@ def watch_game():
 # newest observation of every unit and keyed fact, which game_state() merges with the snapshot.
 STREAM_PROTOCOL = 1
 STREAM_LINE = re.compile(rb"\[Lua\] BagBoard/(\d+) (.*)$")
-STREAM_RECORD = re.compile(rb"^(\d+-[0-9a-f]+) (\d+) ([a-z][a-z0-9_]*) (\d+)/(\d+) (.*)$")
+SESSION_ID = r"\d+-[0-9a-f]+"              # a session's ID: "<start time>-<random hex>"
+RECORD_TYPE = r"[a-z][a-z0-9_]*"            # a record's type
+STREAM_RECORD = re.compile((r"^(%s) (\d+) (%s) (\d+)/(\d+) (.*)$" % (SESSION_ID, RECORD_TYPE)).encode("ascii"))
+SESSION_NAME = re.compile(r"^%s$" % SESSION_ID)
+TYPE_NAME = re.compile(r"^%s$" % RECORD_TYPE)
 STREAM_STORE = os.path.join(DATA, "bagboard-stream.json")
 STREAM_KEEP = 90 * 86400        # a session no record came from for this long is forgotten (the log is long gone)
 STREAM_EVERY = 0.5              # seconds between two looks at the log
@@ -2148,30 +2163,17 @@ class Stream:
             return len(fresh)
 
 
-SNAPSHOT_SESSION = re.compile(r"^\d+-[0-9a-f]+$")
-
-
-def json_shape(value):
-    """A value as parse_saved() reads it, in the shape the addon's toJSON() gives it in the stream: a table with
-    the keys 1..n a list, any other (also an empty one) an object with text keys."""
-    if isinstance(value, ListTable) and value:
-        return [json_shape(value[i]) for i in range(1, len(value) + 1)]
-    if isinstance(value, dict):
-        return {str(k): json_shape(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
-    return value
-
-
 def snapshot_event(entry, now):
     """One entry of BagBoardDB.events ({session, seq, type, data}) as a record the journal takes, as if read from
     the log, or None when it is not an event."""
     if not isinstance(entry, dict):
         return None
     session, seq, kind, data = entry.get("session"), entry.get("seq"), entry.get("type"), entry.get("data")
-    if not (isinstance(session, str) and SNAPSHOT_SESSION.match(session) and isinstance(seq, int)
-            and not isinstance(seq, bool) and isinstance(kind, str) and EVENT_TYPE.match(kind) and is_event(kind)
+    if not (isinstance(session, str) and SESSION_NAME.match(session) and isinstance(seq, int)
+            and not isinstance(seq, bool) and isinstance(kind, str) and TYPE_NAME.match(kind) and is_event(kind)
             and isinstance(data, dict)):
         return None
-    data = json_shape(data)
+    data = page_shape(data, stream=True)
     return {"session": session, "seq": seq, "type": kind, "char": data.get("c"), "at": data.get("at"),
             "data": data, "read": now, "from": "snapshot"}
 
@@ -2717,7 +2719,10 @@ MARKET = None
 # fact of KINDS. They are journaled like every record, never merged into the state (ADR 0001), and served to the
 # agent from the journal (GET /events, /now). A new event type needs nothing here.
 NOT_EVENTS = ("start", "end", "edit")
-JOURNAL_TYPE = re.compile(rb'^\{"read": [^,]*, "session": "[^"]*", "seq": \d+, "type": "([a-z][a-z0-9_]*)"')
+# The head of a journal line as journal() writes it: read, session, seq, type, and (where the character is text or
+# null) char and at; so a line's type is known without parsing its data, which can be 70 KB.
+JOURNAL_HEAD = re.compile((r'^\{"read": ([^,]*), "session": ("(?:[^"\\]|\\.)*"), "seq": \d+, "type": "(%s)"'
+                           r'(?:, "char": ("(?:[^"\\]|\\.)*"|null), "at": ([^,}]*))?' % RECORD_TYPE).encode("ascii"))
 JOURNAL_FILES = re.compile(r"^bagboard-journal-\d{4}-\d{2}\.jsonl$")
 PAYLOAD_STAMP = ("c", "at", "prev")     # in every payload; served beside the event's data, not in it
 
@@ -2760,8 +2765,8 @@ class Events:
         if end < 0:
             return held
         for line in data[:end].split(b"\n"):
-            m = JOURNAL_TYPE.match(line)
-            if m and not is_event(m.group(1).decode("ascii")):
+            m = JOURNAL_HEAD.match(line)
+            if m and not is_event(m.group(3).decode("ascii")):
                 continue
             try:
                 entry = json.loads(line.decode("utf-8"))
@@ -2788,9 +2793,6 @@ class Events:
 EVENTS = Events()
 
 
-EVENT_TYPE = re.compile(r"^[a-z][a-z0-9_]*$")
-
-
 def event_filters(query):
     """The filters of GET /events from its query: {char, session, types, since, until, limit}, each None when not
     given. Raises ValueError for a value it cannot read."""
@@ -2800,14 +2802,13 @@ def event_filters(query):
              "limit": None}
     if one("type") is not None:
         found["types"] = {t for t in one("type").split(",") if t}
-        if not all(EVENT_TYPE.match(t) for t in found["types"]):
+        if not all(TYPE_NAME.match(t) for t in found["types"]):
             raise ValueError("type")
     for name in ("since", "until"):
         if one(name) is not None:
-            value = float(one(name))
-            if not math.isfinite(value):
+            found[name] = finite_number(float(one(name)))
+            if found[name] is None:
                 raise ValueError(name)
-            found[name] = value
     if one("limit") is not None:
         found["limit"] = int(one("limit"))
         if found["limit"] < 0:
@@ -3088,16 +3089,6 @@ THIN_SLOT = 600
 THIN_EVERY = 3600               # seconds between two looks for a month that is over (the first look is at start)
 THIN_STATE = os.path.join(DATA, "bagboard-journal-thinned.json")    # {"version": 1, "files": {name: {size, mtime}}}
 THIN_LOCK = threading.Lock()
-JOURNAL_HEAD = re.compile(rb'^\{"read": ([^,]*), "session": ("(?:[^"\\]|\\.)*"), "seq": \d+, '
-                          rb'"type": "([a-z][a-z0-9_]*)", "char": ("(?:[^"\\]|\\.)*"|null), "at": ([^,}]*)')
-
-
-def finite(raw):
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if math.isfinite(value) else None
 
 
 def reading_slot(line, units):
@@ -3105,28 +3096,21 @@ def reading_slot(line, units):
     other line (events, edits, session control, facts, a line it cannot read, a reading without a time). Only the
     head of the line is read where it has the helper's layout: a reading's data can be 70 KB."""
     head = JOURNAL_HEAD.match(line)
-    if head:
-        if head.group(3).decode("ascii") not in units:
-            return None
-        try:
+    if head and head.group(3).decode("ascii") not in units:
+        return None
+    try:
+        if head and head.group(4) is not None:
             unit = (json.loads(head.group(2)), head.group(3).decode("ascii"), json.loads(head.group(4)))
-        except ValueError:
-            return None
-        at = finite(head.group(5))
-        at = at if at is not None else finite(head.group(1))
-    else:
-        known = JOURNAL_TYPE.match(line)
-        if known and known.group(1).decode("ascii") not in units:
-            return None
-        try:
+            at, read = json.loads(head.group(5)), json.loads(head.group(1))
+        else:
             entry = json.loads(line.decode("utf-8"))
-        except ValueError:
-            return None
-        if not isinstance(entry, dict) or entry.get("type") not in units:
-            return None
-        unit = (entry.get("session"), entry["type"], entry.get("char"))
-        at = entry.get("at") if is_number(entry.get("at")) else entry.get("read")
-        at = at if is_number(at) and math.isfinite(at) else None
+            if not isinstance(entry, dict) or entry.get("type") not in units:
+                return None
+            unit = (entry.get("session"), entry["type"], entry.get("char"))
+            at, read = entry.get("at"), entry.get("read")
+    except ValueError:
+        return None
+    at = finite_number(at if is_number(at) else read)
     if at is None:
         return None
     return json.dumps(unit, ensure_ascii=False), int(at // THIN_SLOT)
