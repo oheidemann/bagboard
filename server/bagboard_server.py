@@ -889,6 +889,10 @@ def game_state():
         merged, stale = merge_state(db, latest)
         if stale and STREAM:
             STREAM.forget(stale)
+        if isinstance(merged, dict) and "events" in merged:
+            # The events the addon keeps for the journal (take_snapshot_events(), from snapshot) are not the
+            # board's: /data, its version and the recommendations stay as they are without them.
+            merged = {k: v for k, v in merged.items() if k != "events"}
         # Every store entry of a known kind is either in use (newer than the snapshot) or stale (merge_state()).
         live = sum(1 for entry in latest.values() if entry.get("type") in KINDS) - len(stale)
         GAME_NOW = GameState(key, merged, live=live, snapshot=db)
@@ -1554,6 +1558,7 @@ def watch_game():
         time.sleep(2)
         try:
             take_ingame_edits()
+            take_snapshot_events()
             apply_recommendations()
         except Exception as error:      # the thread must survive whatever a half-written file can throw
             print("Could not follow the game data: %s" % error)
@@ -1815,6 +1820,7 @@ class Stream:
         self.generation = 0                     # goes up whenever latest changes
         self.store = self.load()
         self.journaled = self.journaled_since_save()    # (session, seq) in the journal but not in the store
+        self.events_journaled = None            # (session, seq) of every event in the journal; read when first needed
 
     @staticmethod
     def load():
@@ -1857,21 +1863,40 @@ class Stream:
         os.makedirs(DATA, exist_ok=True)
         write_json(STREAM_STORE, self.store, indent=1)
 
+    def event_keys(self):
+        """(session, seq) of every event in the journal, whichever way it came (log or snapshot): an event is
+        journaled once by its own session and seq, not by the session's highest seq, so that the snapshot fills in
+        exactly the events the log did not bring. Read from the journal once, then kept up to date by journal()."""
+        if self.events_journaled is None:
+            self.events_journaled = {(e["session"], e["seq"]) for e in EVENTS.all()}
+        return self.events_journaled
+
     def journal(self, records, now):
-        """Appends the records not journaled yet to the journal; returns (file name, its size after), or raises
-        OSError with the journal as it was before."""
+        """Appends the records not journaled yet to the journal (an event also not when the journal has it already,
+        from the snapshot or the log); returns (file name, its size after), or raises OSError with the journal as it
+        was before. A record with "from" (snapshot) carries it into its line."""
         path = journal_file(now)
         os.makedirs(DATA, exist_ok=True)
+        events = self.event_keys()
+        added = set()
         with open(path, "a", encoding="utf-8") as f:
             start = f.tell()
             try:
                 for r in records:
-                    if (r["session"], r["seq"]) in self.journaled:
+                    key = (r["session"], r["seq"])
+                    if key in self.journaled:
                         continue
-                    f.write(json.dumps({"read": round(r["read"], 3), "session": r["session"], "seq": r["seq"],
-                                        "type": r["type"], "char": r["char"], "at": r["at"], "data": r["data"]},
-                                       ensure_ascii=False) + "\n")
+                    if is_event(r["type"]):
+                        if key in events or key in added:
+                            continue
+                        added.add(key)
+                    line = {"read": round(r["read"], 3), "session": r["session"], "seq": r["seq"],
+                            "type": r["type"], "char": r["char"], "at": r["at"], "data": r["data"]}
+                    if r.get("from"):
+                        line["from"] = r["from"]
+                    f.write(json.dumps(line, ensure_ascii=False) + "\n")
                 f.flush()
+                events.update(added)
                 return os.path.basename(path), f.tell()
             except OSError:
                 try:
@@ -2084,6 +2109,77 @@ class Stream:
                 self.save(now)
                 self.journaled = set()          # the store knows them all now
             return len(fresh)
+
+    def take_snapshot_events(self, db):
+        """Journals the events of the snapshot (BagBoardDB.events, the addon's newest EVENTS_KEPT, each with its
+        session and seq) that the journal does not have yet, marked "from": "snapshot": a session played while the
+        helper was not running arrives whole, one partly read from the log gets the rest. The sessions of the store
+        are left alone (the log reader's gap check and highest seq stay its own). Returns the number journaled, or
+        None when the journal could not be written (to be tried again)."""
+        events = db.get("events") if isinstance(db, dict) else None
+        if not isinstance(events, dict):
+            return 0
+        with self.lock:
+            now = time.time()
+            known, fresh = self.event_keys(), []
+            for index in sorted(k for k in events if isinstance(k, int)):
+                record = snapshot_event(events[index], now)
+                if record and (record["session"], record["seq"]) not in known:
+                    fresh.append(record)
+            if not fresh:
+                return 0
+            try:
+                self.journal(fresh, now)    # the store's journal mark stays: event_keys() reads the journal itself
+            except OSError as error:
+                print("Could not write the journal: %s" % error)
+                return None
+            return len(fresh)
+
+
+SNAPSHOT_SESSION = re.compile(r"^\d+-[0-9a-f]+$")
+
+
+def json_shape(value):
+    """A value as parse_saved() reads it, in the shape the addon's toJSON() gives it in the stream: a table with
+    the keys 1..n a list, any other (also an empty one) an object with text keys."""
+    if isinstance(value, ListTable) and value:
+        return [json_shape(value[i]) for i in range(1, len(value) + 1)]
+    if isinstance(value, dict):
+        return {str(k): json_shape(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    return value
+
+
+def snapshot_event(entry, now):
+    """One entry of BagBoardDB.events ({session, seq, type, data}) as a record the journal takes, as if read from
+    the log, or None when it is not an event."""
+    if not isinstance(entry, dict):
+        return None
+    session, seq, kind, data = entry.get("session"), entry.get("seq"), entry.get("type"), entry.get("data")
+    if not (isinstance(session, str) and SNAPSHOT_SESSION.match(session) and isinstance(seq, int)
+            and not isinstance(seq, bool) and isinstance(kind, str) and EVENT_TYPE.match(kind) and is_event(kind)
+            and isinstance(data, dict)):
+        return None
+    data = json_shape(data)
+    return {"session": session, "seq": seq, "type": kind, "char": data.get("c"), "at": data.get("at"),
+            "data": data, "read": now, "from": "snapshot"}
+
+
+SNAPSHOT_EVENTS_SEEN = None     # the snapshot whose events were last taken over (read_snapshot()'s stamp)
+
+
+def take_snapshot_events():
+    """The events of the saved file into the journal, once per change of the file (Stream.take_snapshot_events())."""
+    global SNAPSHOT_EVENTS_SEEN
+    if not STREAM:
+        return 0
+    game = game_state()
+    stamp = game.stamp[0] if game.stamp else None
+    if stamp is None or stamp == SNAPSHOT_EVENTS_SEEN:
+        return 0
+    taken = STREAM.take_snapshot_events(game.snapshot)
+    if taken is not None:
+        SNAPSHOT_EVENTS_SEEN = stamp
+    return taken or 0
 
 
 def watch_stream():
@@ -2619,9 +2715,9 @@ def is_event(kind):
 
 
 def served_event(entry):
-    """An event as /events serves it: the journal line without the time it was read, its data without what the
-    line names already (character, time) and the writer's prev."""
-    event = {k: v for k, v in entry.items() if k != "read"}
+    """An event as /events serves it: the journal line without the time it was read and without which way it came
+    (log or snapshot), its data without what the line names already (character, time) and the writer's prev."""
+    event = {k: v for k, v in entry.items() if k not in ("read", "from")}
     data = entry.get("data")
     event["data"] = {k: v for k, v in data.items() if k not in PAYLOAD_STAMP} if isinstance(data, dict) else {}
     return event
@@ -3125,6 +3221,7 @@ def main():
     taken = take_ingame_edits()
     try:
         STREAM.poll()               # the whole log, before the first request is answered
+        take_snapshot_events()      # then the events only the saved file has
     except Exception as error:
         print("Could not read the game's log: %s" % error)
     try:

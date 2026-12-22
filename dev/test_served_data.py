@@ -146,7 +146,9 @@ class ServedData(RigTest):
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's parser")
     def test_served_data_is_what_the_page_parser_reads(self):
         served = self.helper.get("/data")
-        self.assertEqual(served["db"], page_parser_result(self.scratch.saved()))
+        parsed = page_parser_result(self.scratch.saved())
+        parsed.pop("events", None)      # the events the addon keeps for the journal are not served to the board
+        self.assertEqual(served["db"], parsed)
 
     def test_data_carries_the_version_the_poll_signal_names(self):
         version = self.helper.get("/mtime")["version"]
