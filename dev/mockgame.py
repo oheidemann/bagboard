@@ -78,8 +78,11 @@ function print(...)
   CHAT[#CHAT+1] = line
   if ECHO then io.write("[chat] ", line, "\n") end
 end
+-- The events this client knows (registering any other raises an error, as the client's RegisterEvent does): each
+-- block of the mock that adds a game event names it with knownEvents({ ... }).
 KNOWN_EVENTS = {}
-for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "PLAYER_LOGOUT",
+function knownEvents(list) for _, e in ipairs(list) do KNOWN_EVENTS[e] = 1 end end
+knownEvents({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "PLAYER_LOGOUT",
   "BAG_UPDATE_DELAYED", "PLAYERBANKSLOTS_CHANGED", "BANK_TABS_CHANGED", "BANKFRAME_OPENED", "BANKFRAME_CLOSED",
   "MERCHANT_SHOW", "MERCHANT_UPDATE", "MERCHANT_CLOSED", "AUCTION_HOUSE_CLOSED", "QUEST_PROGRESS", "QUEST_COMPLETE",
   "QUEST_LOG_UPDATE", "SKILL_LINES_CHANGED", "TRADE_SKILL_SHOW", "TRADE_SKILL_LIST_UPDATE", "NEW_RECIPE_LEARNED",
@@ -87,12 +90,12 @@ for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "P
   "CHARACTER_POINTS_CHANGED", "TRAIT_CONFIG_UPDATED", "ACTIVE_TALENT_GROUP_CHANGED",
   "ZONE_CHANGED", "ZONE_CHANGED_INDOORS", "ZONE_CHANGED_NEW_AREA",
   "TAXIMAP_OPENED", "TAXIMAP_CLOSED", "PLAYER_CONTROL_LOST", "PLAYER_CONTROL_GAINED", "HEARTHSTONE_BOUND",
-  "PLAYER_DEAD", "PLAYER_ALIVE", "PLAYER_UNGHOST" }) do KNOWN_EVENTS[e] = 1 end
+  "PLAYER_DEAD", "PLAYER_ALIVE", "PLAYER_UNGHOST" })
 -- Loot windows, casts and kills (Game.loot_window(), cast(), kill()), and the chat lines of others' loot.
-for _, e in ipairs({ "LOOT_READY", "LOOT_OPENED", "LOOT_SLOT_CLEARED", "LOOT_CLOSED", "UNIT_SPELLCAST_SENT",
-  "PARTY_KILL", "UNIT_DIED", "CHAT_MSG_LOOT", "CHAT_MSG_MONEY", "CHAT_MSG_CURRENCY" }) do KNOWN_EVENTS[e] = 1 end
-for _, e in ipairs({ "QUEST_ACCEPTED", "QUEST_TURNED_IN", "QUEST_REMOVED", "QUEST_FINISHED", "PLAYER_LEVEL_CHANGED",
-  "UPDATE_FACTION", "FACTION_STANDING_CHANGED", "CURRENCY_DISPLAY_UPDATE" }) do KNOWN_EVENTS[e] = 1 end
+knownEvents({ "LOOT_READY", "LOOT_OPENED", "LOOT_SLOT_CLEARED", "LOOT_CLOSED", "UNIT_SPELLCAST_SENT",
+  "PARTY_KILL", "UNIT_DIED", "CHAT_MSG_LOOT", "CHAT_MSG_MONEY", "CHAT_MSG_CURRENCY" })
+knownEvents({ "QUEST_ACCEPTED", "QUEST_TURNED_IN", "QUEST_REMOVED", "QUEST_FINISHED", "PLAYER_LEVEL_CHANGED",
+  "UPDATE_FACTION", "FACTION_STANDING_CHANGED", "CURRENCY_DISPLAY_UPDATE" })
 CHAR = { name = "Olpheer", realm = "Heathbloke" }
 META = {}
 C_AddOns = { GetAddOnMetadata = function(addon, field) if addon == "BagBoard" then return META[field] end end }
@@ -150,17 +153,17 @@ BUYBACK, POPUPS, StaticPopupDialogs = {}, {}, {}
 function sell(id, count, price)
   BUYBACK[#BUYBACK+1] = { id = id, count = count or 1, price = price or 10 }
   if #BUYBACK > 12 then table.remove(BUYBACK, 1) end
-  MONEY = MONEY + (price or 10); fire("PLAYER_MONEY")
+  changeMoney(price or 10)
   fire("MERCHANT_UPDATE")
 end
 function GetNumBuybackItems() return #BUYBACK end
-function GetBuybackItemLink(i) return BUYBACK[i] and ("|cffffffff|Hitem:" .. BUYBACK[i].id .. "::::|h[Item " .. BUYBACK[i].id .. "]|h|r") end
+function GetBuybackItemLink(i) return BUYBACK[i] and itemLink(BUYBACK[i].id) end
 function GetBuybackItemInfo(i) local b = BUYBACK[i]; if b then return "Item " .. b.id, 0, b.price, b.count end end
 function BuybackItem(i)
   local b = BUYBACK[i]
   print("(mock) bought back item " .. b.id)
   table.remove(BUYBACK, i)
-  if MERCHANT and MERCHANT.open then MONEY = MONEY - b.price; putInBags(b.id, b.count); fire("PLAYER_MONEY") end
+  if MERCHANT and MERCHANT.open then changeMoney(-b.price); intoBags(b.id, b.count); fire("BAG_UPDATE_DELAYED") end
   fire("MERCHANT_UPDATE")
 end
 function StaticPopup_Show(which, a, b, data) local p = { which = which, data = data }; POPUPS[#POPUPS+1] = p; print("(mock) dialog: " .. StaticPopupDialogs[which].text:format(a, b):gsub("\n", " ")); return p end
@@ -175,6 +178,13 @@ function UnitLevel() return LEVEL end
 function GetLocale() return "deDE" end
 MONEY = 184523
 function GetMoney() return MONEY end
+-- The gold changes (delta in copper, + received): PLAYER_MONEY, as the client fires it; nothing for no change.
+function changeMoney(delta) if delta ~= 0 then MONEY = MONEY + delta; fire("PLAYER_MONEY") end end
+-- An item's link as the client gives it, "Item <id>" for an item ITEMS does not name.
+function itemLink(id)
+  local i = ITEMS[id]
+  return "|cffffffff|Hitem:" .. id .. "::::|h[" .. (i and i[1] or ("Item " .. id)) .. "]|h|r"
+end
 function InCombatLockdown() return false end
 -- Secret values (Midnight-style): SECRET stands for one; issecretvalue() tells it, as the client's does.
 SECRET = newproxy()
@@ -216,7 +226,7 @@ function TakeTaxiNode(i)
   local n = taxiNode(i)
   if not n or n.type ~= "REACHABLE" then return end
   C_Timer.After(0.2, function()
-    if (n.cost or 0) > 0 then MONEY = MONEY - n.cost; fire("PLAYER_MONEY") end
+    changeMoney(-(n.cost or 0))
     TAXI.open, PLACE.taxi = false, true
     fire("TAXIMAP_CLOSED")
     fire("PLAYER_CONTROL_LOST")
@@ -264,7 +274,7 @@ function GetLootSlotInfo(i)
 end
 function GetLootSlotLink(i)
   local s = lootSlot(i)
-  if s and s.kind == 1 then return "|cffffffff|Hitem:" .. s.id .. "::::|h[" .. (ITEMS[s.id] and ITEMS[s.id][1] or s.id) .. "]|h|r" end
+  if s and s.kind == 1 then return itemLink(s.id) end
 end
 function GetLootSourceInfo(i) local s = lootSlot(i); if s then return unpack(s.sources) end end
 function LootSlotHasItem(i) local s = lootSlot(i); return s ~= nil and s.kind == 1 end
@@ -275,7 +285,7 @@ function openLoot(window, autoloot, fromItem)
     for i, s in ipairs(LOOT.slots) do
       if not s.taken then
         s.taken = true
-        if s.copper then MONEY = MONEY + s.copper; fire("PLAYER_MONEY") end
+        changeMoney(s.copper or 0)
         fire("LOOT_SLOT_CLEARED", i)
       end
     end
@@ -313,7 +323,7 @@ C_Item = {
   GetItemInfo = function(id)
     if PENDING[id] then PENDING[id] = nil; return nil end
     local i = ITEMS[id]; if not i then return nil end
-    return i[1], "|cffffffff|Hitem:" .. id .. "|h[" .. i[1] .. "]|h|r", i[2], i[3], i[4], i[5], i[6], i[7], i[8], 134000, i[9], i[10], i[11], i[12], 0, nil, i[13]
+    return i[1], itemLink(id), i[2], i[3], i[4], i[5], i[6], i[7], i[8], 134000, i[9], i[10], i[11], i[12], 0, nil, i[13]
   end,
   RequestLoadItemDataByID = function() end,
   GetItemIDByGUID = function(guid) return ITEM_GUIDS[guid] end,
@@ -327,7 +337,7 @@ C_Container = {
   GetContainerNumSlots = function(bag) return BAGS[bag] and #BAGS[bag] or 0 end,
   GetContainerItemInfo = function(bag, slot)
     local s = BAGS[bag] and BAGS[bag][slot]; if not s then return nil end
-    return { itemID = s[1], stackCount = s[2], isBound = (s[1] == 5075), hyperlink = "|cffffffff|Hitem:" .. s[1] .. "|h[" .. ITEMS[s[1]][1] .. "]|h|r" }
+    return { itemID = s[1], stackCount = s[2], isBound = (s[1] == 5075), hyperlink = itemLink(s[1]) }
   end,
   UseContainerItem = function(bag, slot)
     local s = BAGS[bag] and BAGS[bag][slot]
@@ -349,10 +359,23 @@ ITEMS[159] = {"Erfrischendes Quellwasser", 1, 5, 1, "Verbrauchbar", "Speis & Tra
 MERCHANT = { guid = "Creature-0-5250-1-17-3164-00004A1B2C", name = "Jark", open = false,
   stock = { { id = 159, price = 25, stack = 5 }, { id = 3372, price = 40, stack = 1 } } }
 REPAIR = 1234
-function putInBags(id, count)
-  for _, bag in ipairs({ 0, 1, 2, 3, 4 }) do
-    for slot, s in ipairs(BAGS[bag] or {}) do
-      if not s then BAGS[bag][slot] = { id, count }; fire("BAG_UPDATE_DELAYED"); return true end
+-- Pieces into the bags as the client puts them: onto stacks of the same item up to its stack size, the rest into
+-- empty slots. No event: the caller fires BAG_UPDATE_DELAYED when the client would.
+function intoBags(id, count)
+  local limit = ITEMS[id] and ITEMS[id][7] or 20
+  for bag = 0, NUM_BAG_SLOTS do
+    for _, s in ipairs(BAGS[bag] or {}) do
+      if s and s[1] == id and s[2] < limit then
+        local n = math.min(count, limit - s[2]); s[2] = s[2] + n; count = count - n
+        if count == 0 then return end
+      end
+    end
+  end
+  for bag = 0, NUM_BAG_SLOTS do
+    local slots = BAGS[bag] or {}
+    for i = 1, #slots do
+      if not slots[i] then slots[i] = { id, math.min(count, limit) }; count = count - slots[i][2] end
+      if count <= 0 then return end
     end
   end
 end
@@ -360,7 +383,7 @@ function openMerchant() NPC, MERCHANT.open, UNIT_GUIDS.npc = MERCHANT, true, MER
 function closeMerchant() NPC, MERCHANT.open, UNIT_GUIDS.npc = nil, false, nil; fire("MERCHANT_CLOSED") end
 function GetMerchantNumItems() return MERCHANT.open and #MERCHANT.stock or 0 end
 function GetMerchantItemID(i) local s = MERCHANT.open and MERCHANT.stock[i]; return s and s.id end
-function GetMerchantItemLink(i) local s = MERCHANT.open and MERCHANT.stock[i]; return s and ("|cffffffff|Hitem:" .. s.id .. "::::|h[" .. ITEMS[s.id][1] .. "]|h|r") end
+function GetMerchantItemLink(i) local s = MERCHANT.open and MERCHANT.stock[i]; return s and itemLink(s.id) end
 C_MerchantFrame = { GetItemInfo = function(i)
   local s = MERCHANT.open and MERCHANT.stock[i]
   if s then return { name = ITEMS[s.id][1], price = s.price, stackCount = s.stack, numAvailable = -1, isPurchasable = true, isUsable = true, hasExtendedCost = false } end
@@ -372,14 +395,14 @@ function BuyMerchantItem(i, quantity)
   local count = quantity or s.stack
   local cost = math.floor(s.price * count / s.stack + 0.5)
   if cost > MONEY then return end                              -- the client says "not enough money"
-  C_Timer.After(0.2, function() MONEY = MONEY - cost; putInBags(s.id, count); fire("PLAYER_MONEY") end)
+  C_Timer.After(0.2, function() changeMoney(-cost); intoBags(s.id, count); fire("BAG_UPDATE_DELAYED") end)
 end
 function CanMerchantRepair() return MERCHANT.open end
 function GetRepairAllCost() return REPAIR, REPAIR > 0 end
 function RepairAllItems(guild)
   local cost = REPAIR
   if not MERCHANT.open or cost == 0 then return end
-  C_Timer.After(0.2, function() REPAIR = 0; if not guild then MONEY = MONEY - cost; fire("PLAYER_MONEY") end end)
+  C_Timer.After(0.2, function() REPAIR = 0; if not guild then changeMoney(-cost) end end)
 end
 C_Bank = { FetchPurchasedBankTabIDs = function() return { 5 } end }
 Enum = { TooltipDataType = { Item = 0 }, BankType = { Character = 0, Account = 2 }, GameRule = { PvPRuleset = 1, RPRuleset = 2, HardcoreRuleset = 3 } }
@@ -497,31 +520,11 @@ function dump(name) local buf = { "\n" .. name .. " = " }; ser(_G[name], "", buf
 # auction house with its invoice) and sending mail. Taking from the inbox and sending are answered by the "server" a
 # moment later (MAIL_DELAY), as in the client: right after the call the mail still holds what was taken.
 MAIL_AND_CRAFT = r'''
-for _, e in ipairs({ "UNIT_SPELLCAST_SUCCEEDED", "TRADE_SKILL_ITEM_CRAFTED_RESULT", "MAIL_SHOW", "MAIL_CLOSED",
+knownEvents({ "UNIT_SPELLCAST_SUCCEEDED", "TRADE_SKILL_ITEM_CRAFTED_RESULT", "MAIL_SHOW", "MAIL_CLOSED",
   "MAIL_INBOX_UPDATE", "MAIL_SUCCESS", "MAIL_FAILED", "MAIL_SEND_SUCCESS", "CLOSE_INBOX_ITEM",
-  "PLAYER_INTERACTION_MANAGER_FRAME_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" }) do KNOWN_EVENTS[e] = 1 end
--- MONEY and GetMoney() are WORLD's; hooksecurefunc (CLIENT) post-hooks any global function (SendMail, TakeInboxItem, ...).
-local function changeMoney(delta) if delta ~= 0 then MONEY = MONEY + delta; fire("PLAYER_MONEY") end end
-
-local function link(id) local i = ITEMS[id]; return "|cffffffff|Hitem:" .. id .. "::::|h[" .. (i and i[1] or ("Item " .. id)) .. "]|h|r" end
-local function intoBags(id, count)
-  local limit = ITEMS[id] and ITEMS[id][7] or 20
-  for bag = 0, NUM_BAG_SLOTS do
-    for _, s in ipairs(BAGS[bag] or {}) do
-      if s and s[1] == id and s[2] < limit then
-        local n = math.min(count, limit - s[2]); s[2] = s[2] + n; count = count - n
-        if count == 0 then return end
-      end
-    end
-  end
-  for bag = 0, NUM_BAG_SLOTS do
-    local slots = BAGS[bag] or {}
-    for i = 1, #slots do
-      if not slots[i] then slots[i] = { id, math.min(count, limit) }; count = count - slots[i][2] end
-      if count <= 0 then return end
-    end
-  end
-end
+  "PLAYER_INTERACTION_MANAGER_FRAME_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" })
+-- MONEY, changeMoney(), itemLink() and intoBags() are WORLD's; hooksecurefunc (CLIENT) post-hooks any global
+-- function (SendMail, TakeInboxItem, ...).
 local function fromBags(id, count)
   for bag = 0, NUM_BAG_SLOTS do
     local slots = BAGS[bag] or {}
@@ -549,7 +552,7 @@ C_TradeSkillUI.CraftRecipe = function(id, count)
       intoBags(r.out, made)
       CRAFTING.casts = CRAFTING.casts + 1
       local guid = "Cast-3-1-1-1-" .. id .. "-" .. CRAFTING.casts
-      local result = { itemID = r.out, quantity = made, hyperlink = link(r.out), itemGUID = "Item-1-0-" .. CRAFTING.casts,
+      local result = { itemID = r.out, quantity = made, hyperlink = itemLink(r.out), itemGUID = "Item-1-0-" .. CRAFTING.casts,
         craftingQuality = 0, isCrit = false, multicraft = 0, isEnchant = false }
       if CRAFTING.order == "result first" then fire("TRADE_SKILL_ITEM_CRAFTED_RESULT", result) end
       fire("UNIT_SPELLCAST_SUCCEEDED", "player", guid, id)
@@ -577,13 +580,13 @@ function GetInboxHeaderInfo(i)
   local count, first = 0, nil
   for a = 1, ATTACHMENTS_MAX_RECEIVE do local x = m.items and m.items[a]; if x then count = count + 1; first = first or x end end
   return 133458, nil, m.sender, m.subject, m.money or 0, m.cod or 0, m.days or 30, count > 0 and count or nil,
-    m.read or false, false, false, not m.ah, false, first and first[2] or nil, first and link(first[1]) or nil
+    m.read or false, false, false, not m.ah, false, first and first[2] or nil, first and itemLink(first[1]) or nil
 end
 function GetInboxItem(i, a)
   local x = INBOX[i] and INBOX[i].items and INBOX[i].items[a]
   if x then return ITEMS[x[1]] and ITEMS[x[1]][1] or ("Item " .. x[1]), x[1], 134000, x[2], 1, true, false end
 end
-function GetInboxItemLink(i, a) local x = INBOX[i] and INBOX[i].items and INBOX[i].items[a]; return x and link(x[1]) end
+function GetInboxItemLink(i, a) local x = INBOX[i] and INBOX[i].items and INBOX[i].items[a]; return x and itemLink(x[1]) end
 function GetInboxInvoiceInfo(i)
   local v = INBOX[i] and INBOX[i].invoice
   if v then return v.invoiceType, v.itemName, v.playerName, v.bid, v.buyout, v.deposit, v.consignment, 0, 0, 0, v.count end
@@ -655,7 +658,7 @@ function GetSendMailItem(a)
   local x = SENDMAIL.items[a]
   if x then return ITEMS[x[1]] and ITEMS[x[1]][1] or ("Item " .. x[1]), x[1], 134000, x[2], 1 end
 end
-function GetSendMailItemLink(a) local x = SENDMAIL.items[a]; return x and link(x[1]) end
+function GetSendMailItemLink(a) local x = SENDMAIL.items[a]; return x and itemLink(x[1]) end
 function SetSendMailMoney(n) SENDMAIL.money = n; return true end
 function SetSendMailCOD(n) SENDMAIL.cod = n end
 function GetSendMailMoney() return SENDMAIL.money end
@@ -683,13 +686,12 @@ end
 # ITEM_PURCHASED, "commodity": COMMODITY_PURCHASE_SUCCEEDED, "commodityid": COMMODITY_PURCHASED); AH.confirm: posts need a
 # confirmation (ConfirmPostItem / ConfirmPostCommodity). AH.listings: other players' auctions for PlaceBid.
 AUCTION_HOUSE = r"""
-for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_AUCTION_CREATED", "OWNED_AUCTIONS_UPDATED", "AUCTION_CANCELED",
+knownEvents({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_AUCTION_CREATED", "OWNED_AUCTIONS_UPDATED", "AUCTION_CANCELED",
   "AUCTION_HOUSE_PURCHASE_COMPLETED", "ITEM_PURCHASED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PURCHASE_SUCCEEDED",
-  "COMMODITY_PURCHASE_FAILED", "COMMODITY_PURCHASED" }) do KNOWN_EVENTS[e] = 1 end
+  "COMMODITY_PURCHASE_FAILED", "COMMODITY_PURCHASED" })
 AH_LAG = 0.3
 AH = { owned = {}, listings = {}, nextID = 7001, confirm = false,
        messages = { item = true, itemid = true, commodity = true, commodityid = true } }
-local function itemLink(id) return "|cffffffff|Hitem:" .. id .. "::::|h[" .. ITEMS[id][1] .. "]|h|r" end
 ItemLocation = { CreateFromBagAndSlot = function(self, bag, slot) return { bag = bag, slot = slot } end }
 local function at(loc) return loc and BAGS[loc.bag] and BAGS[loc.bag][loc.slot] or nil end
 C_Item.GetItemID = function(loc) local s = at(loc); return s and s[1] end
@@ -704,7 +706,7 @@ local function deposit(id, duration, quantity) return math.floor(ITEMS[id][9] * 
 local function post(loc, duration, quantity, bid, buyout)
   local id = C_Item.GetItemID(loc)
   C_Timer.After(AH_LAG, function()
-    MONEY = MONEY - deposit(id, duration, quantity); fire("PLAYER_MONEY")
+    changeMoney(-deposit(id, duration, quantity))
     local s = at(loc)
     s[2] = s[2] - quantity
     if s[2] <= 0 then BAGS[loc.bag][loc.slot] = false end
@@ -739,7 +741,7 @@ C_AuctionHouse = {
       local a, i = owned(id)
       if not a then return end
       local fee = C_AuctionHouse.GetCancelCost(id)
-      if fee > 0 then MONEY = MONEY - fee; fire("PLAYER_MONEY") end
+      changeMoney(-fee)
       table.remove(AH.owned, i)
       fire("AUCTION_CANCELED", id)
       fire("OWNED_AUCTIONS_UPDATED")
@@ -751,7 +753,7 @@ C_AuctionHouse = {
     C_Timer.After(AH_LAG, function()
       if not (a and a.buyoutAmount and amount >= a.buyoutAmount) then return end
       AH.listings[id] = nil
-      MONEY = MONEY - amount; fire("PLAYER_MONEY")
+      changeMoney(-amount)
       if AH.messages.item then fire("AUCTION_HOUSE_PURCHASE_COMPLETED", id) end
       if AH.messages.itemid then fire("ITEM_PURCHASED", a.itemKey.itemID) end
     end)
@@ -761,7 +763,7 @@ C_AuctionHouse = {
   end,
   ConfirmCommoditiesPurchase = function(id, quantity)
     C_Timer.After(AH_LAG, function()
-      MONEY = MONEY - (AH.commodity[id] or 0) * quantity; fire("PLAYER_MONEY")
+      changeMoney(-(AH.commodity[id] or 0) * quantity)
       if AH.messages.commodity then fire("COMMODITY_PURCHASE_SUCCEEDED") end
       if AH.messages.commodityid then fire("COMMODITY_PURCHASED", id, quantity) end
     end)
@@ -811,9 +813,9 @@ end
 #                                       both accept, the window closes, and the gold changes a moment after
 #                                       (money > 0: received, < 0: given)
 MONEY_WINDOWS = r'''
-for _, e in ipairs({ "TRAINER_SHOW", "TRAINER_CLOSED", "TRADE_SHOW", "TRADE_CLOSED", "TRADE_REQUEST",
+knownEvents({ "TRAINER_SHOW", "TRAINER_CLOSED", "TRADE_SHOW", "TRADE_CLOSED", "TRADE_REQUEST",
   "TRADE_ACCEPT_UPDATE", "TRADE_MONEY_CHANGED", "PLAYER_TRADE_MONEY", "UI_INFO_MESSAGE",
-  "GUILDBANKFRAME_OPENED", "GUILDBANKFRAME_CLOSED" }) do KNOWN_EVENTS[e] = 1 end
+  "GUILDBANKFRAME_OPENED", "GUILDBANKFRAME_CLOSED" })
 TRAINER = { name = "Kray", guid = "Creature-0-5250-1-17-3347-00004A1B2D", open = false,
   services = { { name = "Alchimie (Experte)", cost = 5000 }, { name = "Heiltrank", cost = 250 } } }
 function openTrainer()
@@ -829,7 +831,7 @@ function GetTrainerServiceCost(i) local s = TRAINER.open and TRAINER.services[i]
 function BuyTrainerService(i)
   local s = TRAINER.open and TRAINER.services[i]
   if not s or s.cost > MONEY then return end
-  C_Timer.After(0.2, function() MONEY = MONEY - s.cost; fire("PLAYER_MONEY") end)
+  C_Timer.After(0.2, function() changeMoney(-s.cost) end)
 end
 TRADE = nil
 function openTrade(name)
@@ -846,7 +848,7 @@ function trade(money)
   fire("TRADE_ACCEPT_UPDATE", 1, 1)
   TRADE, NPC, UNIT_GUIDS.npc = nil, nil, nil
   fire("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", 1); fire("TRADE_CLOSED")
-  C_Timer.After(0.3, function() MONEY = MONEY + money; fire("PLAYER_MONEY") end)
+  C_Timer.After(0.3, function() changeMoney(money) end)
 end
 '''
 
@@ -923,7 +925,7 @@ function GetQuestItemInfo(kind, i)
 end
 function GetQuestItemLink(kind, i)
   local list = kind == "choice" and offered("choices") or kind == "reward" and offered("rewards") or {}
-  return list[i] and ("|cffffffff|Hitem:" .. list[i][1] .. "::::|h[Item]|h|r")
+  return list[i] and itemLink(list[i][1])
 end
 function GetRewardMoney() return OFFER and OFFER.money or 0 end
 function GetRewardXP() return OFFER and OFFER.xp or 0 end
@@ -938,7 +940,7 @@ function GetQuestReward(choice)
   local o = OFFER; if not o then return end
   C_Timer.After(0.2, function()
     LOG[o.id] = nil
-    if (o.money or 0) ~= 0 then MONEY = MONEY + o.money; fire("PLAYER_MONEY") end
+    changeMoney(o.money or 0)
     fire("QUEST_TURNED_IN", o.id, o.xp or 0, o.money or 0)
     fire("QUEST_REMOVED", o.id, false)
     for _, c in ipairs(o.currencies or {}) do gainCurrency(c[1], c[2]) end
