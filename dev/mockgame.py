@@ -86,6 +86,9 @@ for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "P
   "GET_ITEM_INFO_RECEIVED", "PLAYER_MONEY", "PLAYER_LEVEL_UP", "PLAYER_EQUIPMENT_CHANGED", "PLAYER_TALENT_UPDATE",
   "CHARACTER_POINTS_CHANGED", "TRAIT_CONFIG_UPDATED", "ACTIVE_TALENT_GROUP_CHANGED",
   "ZONE_CHANGED", "ZONE_CHANGED_INDOORS", "ZONE_CHANGED_NEW_AREA" }) do KNOWN_EVENTS[e] = 1 end
+-- Loot windows, casts and kills (Game.loot_window(), cast(), kill()), and the chat lines of others' loot.
+for _, e in ipairs({ "LOOT_READY", "LOOT_OPENED", "LOOT_SLOT_CLEARED", "LOOT_CLOSED", "UNIT_SPELLCAST_SENT",
+  "PARTY_KILL", "UNIT_DIED", "CHAT_MSG_LOOT", "CHAT_MSG_MONEY", "CHAT_MSG_CURRENCY" }) do KNOWN_EVENTS[e] = 1 end
 CHAR = { name = "Olpheer", realm = "Heathbloke" }
 META = {}
 C_AddOns = { GetAddOnMetadata = function(addon, field) if addon == "BagBoard" then return META[field] end end }
@@ -176,6 +179,49 @@ function GetSubZoneText() return PLACE.subzone end
 function GetMinimapZoneText() return PLACE.subzone ~= "" and PLACE.subzone or PLACE.zone end
 function IsInInstance() if PLACE.instance then return true, PLACE.instance end return false, "none" end
 function UnitOnTaxi(unit) return unit == "player" and PLACE.taxi or false end
+
+-- GUIDs: the player's (UNIT_GUIDS.player), the names the client gives for GUIDs (GUID_NAMES; a value may be SECRET),
+-- and the item IDs of container items (ITEM_GUIDS).
+UNIT_GUIDS = { player = "Player-5208-0A1B2C3D" }
+GUID_NAMES, ITEM_GUIDS = {}, {}
+function UnitGUID(unit) return UNIT_GUIDS[unit] end
+function UnitNameFromGUID(guid) return GUID_NAMES[guid] end
+-- The group: the names of the other players in it (GROUP[name] = true); the client takes their names as units.
+GROUP = {}
+function UnitIsPlayer(unit) return unit == "player" or GROUP[unit] == true end
+function UnitInParty(unit) return unit == "player" or GROUP[unit] == true end
+function UnitInRaid(unit) return nil end
+function IsInGroup() return next(GROUP) ~= nil end
+GOLD_AMOUNT, SILVER_AMOUNT, COPPER_AMOUNT = "%d Gold", "%d Silber", "%d Kupfer"
+-- The loot window (Game.loot_window()): LOOT = {fishing, slots = {{kind (1 item, 2 money, 3 currency), id, n, text
+-- (the coin text of a money slot), sources = {guid, count, ...}, taken}}}; a slot taken is empty, as the client's.
+LOOT = nil
+local function lootSlot(i) local s = LOOT and LOOT.slots[i]; if s and not s.taken then return s end end
+function GetNumLootItems() return LOOT and #LOOT.slots or 0 end
+function GetLootSlotType(i) local s = lootSlot(i); return s and s.kind or 0 end
+function GetLootSlotInfo(i)
+  local s = lootSlot(i); if not s then return nil end
+  if s.kind == 1 then return 134000, ITEMS[s.id] and ITEMS[s.id][1] or ("Item " .. s.id), s.n, nil, 1, false, false, nil, false end
+  if s.kind == 2 then return 133784, s.text, 0, nil, 0, false, false, nil, false end
+  return 1, "Währung " .. s.id, s.n, s.id, 1, false, false, nil, false
+end
+function GetLootSlotLink(i)
+  local s = lootSlot(i)
+  if s and s.kind == 1 then return "|cffffffff|Hitem:" .. s.id .. "::::|h[" .. (ITEMS[s.id] and ITEMS[s.id][1] or s.id) .. "]|h|r" end
+end
+function GetLootSourceInfo(i) local s = lootSlot(i); if s then return unpack(s.sources) end end
+function LootSlotHasItem(i) local s = lootSlot(i); return s ~= nil and s.kind == 1 end
+function IsFishingLoot() return LOOT and LOOT.fishing or false end
+function openLoot(window, autoloot, fromItem)
+  LOOT = window
+  local function takeAll() for i, s in ipairs(LOOT.slots) do if not s.taken then s.taken = true; fire("LOOT_SLOT_CLEARED", i) end end end
+  fire("LOOT_READY", autoloot)
+  if autoloot then takeAll() end         -- fast autoloot: the window is empty before LOOT_OPENED
+  fire("LOOT_OPENED", autoloot, fromItem)
+  takeAll()
+  fire("LOOT_CLOSED")
+  LOOT = nil
+end
 function ReloadUI() print("RELOAD") end
 NUM_BAG_SLOTS = 4
 
@@ -205,6 +251,7 @@ C_Item = {
     return i[1], "|cffffffff|Hitem:" .. id .. "|h[" .. i[1] .. "]|h|r", i[2], i[3], i[4], i[5], i[6], i[7], i[8], 134000, i[9], i[10], i[11], i[12], 0, nil, i[13]
   end,
   RequestLoadItemDataByID = function() end,
+  GetItemIDByGUID = function(guid) return ITEM_GUIDS[guid] end,
 }
 BAGS = {
   [0] = { {2449, 14}, {2453, 20}, {2453, 6}, {3820, 9}, false, {5075, 7}, {4865, 3}, {6659, 1}, {929, 4}, false, false, false, false, false, false, false },
@@ -686,6 +733,46 @@ class Game:
             world[key] = value
         if event:
             self.fire(event)
+
+    def loot_window(self, slots, fishing=False, from_item=False, autoloot=True):
+        """The player's own loot window opens, is looted and closes (LOOT_READY, with autoloot every slot taken at
+        once, LOOT_OPENED, LOOT_SLOT_CLEARED, LOOT_CLOSED). slots: {"item": id, "n": count} or {"money": copper}
+        or {"currency": id, "n": count}, each with "from": the source GUIDs (the count each gave is n; "secret" for a
+        secret one)."""
+        def lua_string(text):
+            return '"%s"' % str(text).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        rows = []
+        for slot in slots:
+            sources = ", ".join("%s, %d" % ("SECRET" if g == "secret" else lua_string(g), slot.get("n", 1))
+                                for g in slot.get("from", []))
+            if "money" in slot:
+                copper = slot["money"]
+                coins = [(copper // 10000, "Gold"), (copper // 100 % 100, "Silber"), (copper % 100, "Kupfer")]
+                text = "\n".join("%d %s" % (n, unit) for n, unit in coins if n)
+                rows.append("{ kind = 2, text = %s, sources = { %s } }" % (lua_string(text), sources))
+            elif "currency" in slot:
+                rows.append("{ kind = 3, id = %d, n = %d, sources = { %s } }" % (slot["currency"], slot["n"], sources))
+            else:
+                rows.append("{ kind = 1, id = %d, n = %d, sources = { %s } }" % (slot["item"], slot["n"], sources))
+        self.run("openLoot({ fishing = %s, slots = { %s } }, %s, %s)" % (
+            "true" if fishing else "false", ", ".join(rows), "true" if autoloot else "false",
+            "true" if from_item else "false"))
+
+    def cast(self, target, spell):
+        """The player starts casting spell at target (a name; UNIT_SPELLCAST_SENT), as when gathering or opening."""
+        self.fire("UNIT_SPELLCAST_SENT", "player", target, "Cast-3-5208-1-1-%d-0000C1D2E3" % spell, spell)
+
+    def kill(self, target, by=None):
+        """A unit dies to a party member (PARTY_KILL attacker, target), by default to the player. target and by:
+        GUIDs, or the string "secret" for a secret value."""
+        g = self._live().globals()
+        value = lambda v: g.SECRET if v == "secret" else v
+        self.fire("PARTY_KILL", value(by or g.UNIT_GUIDS.player), value(target))
+        self.fire("UNIT_DIED", value(target))
+
+    def chat_message(self, event, *args):
+        """A chat message (CHAT_MSG_LOOT and the like, with the text, the player's name, ..., the GUID)."""
+        self.fire(event, *args)
 
     def advance(self, seconds):
         """The clock moves on by seconds; every timer that comes due meanwhile runs, in order."""
