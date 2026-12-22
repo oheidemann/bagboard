@@ -369,6 +369,7 @@ local function recordEvent(kind, fields)
     event = true, due = now + EVENT_WAIT }
   keepEvent(kind, seq, payload)
   stream.events = stream.events + 1
+  if stream.onEvent then pcall(stream.onEvent, kind, payload) end      -- the money an event accounts for
   schedule(EVENT_WAIT)
   return seq
 end
@@ -567,7 +568,9 @@ local function deadAtLogin()
   if deadState then return end
   if try(UnitIsGhost, "player") then deadState = "ghost" elseif try(UnitIsDead, "player") then deadState = "dead" end
 end
-  return { resumeFlight = resumeFlight, deadAtLogin = deadAtLogin, onControlGained = onControlGained, noteBind = noteBind, noteDeath = noteDeath, noteAlive = noteAlive }
+  -- A node taken whose flight is not recorded yet: its cost is paid, the flight event comes within FLIGHT_START.
+  local function pending() return flight ~= nil and not flight.recorded end
+  return { pending = pending, resumeFlight = resumeFlight, deadAtLogin = deadAtLogin, onControlGained = onControlGained, noteBind = noteBind, noteDeath = noteDeath, noteAlive = noteAlive }
 end)()
 
 -- Loot and kills (events loot and kill, docs/stream.md). Only the player's own loot window fires the loot events,
@@ -761,6 +764,7 @@ end
 -- sent: how many records the session wrote, this one included; last: the session's last seq (its own: it is the
 -- last reading, and the snapshot written now ends with it, BagBoardDB.seq).
 local function endSession()
+  if stream.beforeEnd then pcall(stream.beforeEnd) end                -- a change of gold not yet explained
   stream.flushAt = nil
   local records = takePending()
   if DB and DB.session then
@@ -3387,6 +3391,153 @@ pcall(hookMail)
   alsoOn("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(kind) if plain(kind) == 17 then closed() end end)
 end
 craftAndMailEvents()
+
+-- In a function of its own: the main chunk is near Lua 5.1's limit of 200 locals.
+local function moneyEvents()
+---------------------------------------------------------------------------
+-- Money with a cause: the event money (docs/stream.md, "Gold"). Every change of the gold that no other event
+-- accounts for is a money event with the change, the gold after and the window that was open, so that the events
+-- of a session add up exactly to its change in gold.
+---------------------------------------------------------------------------
+
+-- The changes of gold (PLAYER_MONEY) and the money the events say moved are added up against each other, per window
+-- they happened in; once neither has changed for MONEY_WAIT seconds (and no loot window or flight that will record
+-- its money is still open), what is left over in a window is a money event. The events and the change of gold come
+-- in either order and some seconds apart (a loot is recorded when its window closes, a flight once the taxi is on),
+-- hence the wait. A change in one window and an event of the same money in another (the flight recorded after the
+-- taxi map closed) cancel out; whatever is left, the money events make the session add up.
+local MONEY_WAIT = 10
+local WINDOW_GRACE = 2           -- a window still counts this long after it closed (a trade's money comes after)
+
+-- The gold an event moved, in copper (+ received, - paid), from its own fields (docs/stream.md, "Gold"); the
+-- types not listed move none.
+local function n(v) v = plain(v); return type(v) == "number" and v or 0 end
+local GOLD = {
+  sell = function(f) return n(f.money) end,
+  buy = function(f) return -n(f.price) end,
+  buyback = function(f) return -n(f.price) end,
+  repair = function(f) return f.guild and 0 or -n(f.cost) end,
+  flight = function(f) return -n(f.cost) end,
+  post = function(f) return -n(f.deposit) end,
+  cancel = function(f) return -n(f.cost) end,
+  ahbuy = function(f) return -n(f.price) end,
+  ahsold = function(f) return n(f.money) end,
+  ahwon = function(f) return n(f.money) end,
+  turnin = function(f) return n(f.money) end,
+  mailsent = function(f) return -n(f.money) - n(f.postage) end,
+  mailtaken = function(f) return n(f.money) - n(f.cod) end,
+  loot = function(f)
+    local sum = 0
+    for _, s in ipairs(type(f.slots) == "table" and f.slots or {}) do
+      if type(s) == "table" then sum = sum + n(s.money) end
+    end
+    return sum
+  end,
+}
+
+-- The windows: opened and closed by their own events and by the interaction frame's (its types: 1 TradePartner,
+-- 5 Merchant, 6 TaxiNode, 7 Trainer, 8 Banker, 10 GuildBanker, 12 Vendor, 17 MailInfo, 21 Auctioneer, 67 and 68
+-- the character's and the account's bank). The window of a change is the one opened last that is still open, else
+-- the one closed last within WINDOW_GRACE seconds.
+local INTERACTION = { [1] = "trade", [5] = "merchant", [6] = "flightmaster", [7] = "trainer", [8] = "bank",
+  [10] = "bank", [12] = "merchant", [17] = "mailbox", [21] = "auctionhouse", [67] = "bank", [68] = "bank" }
+local OPENS = { TRADE_SHOW = "trade", MERCHANT_SHOW = "merchant", TAXIMAP_OPENED = "flightmaster",
+  TRAINER_SHOW = "trainer", BANKFRAME_OPENED = "bank", GUILDBANKFRAME_OPENED = "bank", MAIL_SHOW = "mailbox",
+  AUCTION_HOUSE_SHOW = "auctionhouse" }
+local CLOSES = { TRADE_CLOSED = "trade", MERCHANT_CLOSED = "merchant", TAXIMAP_CLOSED = "flightmaster",
+  TRAINER_CLOSED = "trainer", BANKFRAME_CLOSED = "bank", GUILDBANKFRAME_CLOSED = "bank", MAIL_CLOSED = "mailbox",
+  AUCTION_HOUSE_CLOSED = "auctionhouse" }
+local windows = {}               -- name -> { open, t (GetTime of opening or closing) }
+local function opened(name) if name then windows[name] = { open = true, t = GetTime() } end end
+local function closed(name) if name and windows[name] then windows[name] = { open = false, t = GetTime() } end end
+local function windowNow()
+  local open, recent
+  local now = GetTime()
+  for name, w in pairs(windows) do
+    if w.open and (not open or w.t > windows[open].t) then open = name end
+    if not w.open and now - w.t <= WINDOW_GRACE and (not recent or w.t > windows[recent].t) then recent = name end
+  end
+  return open or recent
+end
+
+-- last: the gold last seen; windows' sums: per window, the changes of gold less the events' money since the last
+-- look ({ diff, at and gold: the time and the gold after its last change }); due: when to look; waiting: a look is
+-- scheduled.
+local m = { sums = {} }
+local function sumFor(window)
+  window = window or "unknown"
+  m.sums[window] = m.sums[window] or { diff = 0 }
+  return m.sums[window]
+end
+local look
+local function lookIn(seconds)
+  if m.waiting then return end
+  m.waiting = true
+  C_Timer.After(seconds, function() m.waiting = false; pcall(look) end)
+end
+local function arm()
+  m.due = GetTime() + MONEY_WAIT
+  lookIn(MONEY_WAIT)
+end
+look = function(now)
+  local left = {}
+  for window, sum in pairs(m.sums) do
+    if sum.diff ~= 0 then left[#left + 1] = { window = window, sum = sum } end
+  end
+  if #left == 0 then m.sums = {}; return end
+  if not now then
+    local wait = (m.due or 0) - GetTime()
+    if lootOpen or travel.pending() then wait = math.max(wait, 1) end
+    if wait > 0 then lookIn(wait); return end
+  end
+  m.sums = {}
+  for i = 1, #left do
+    for j = i + 1, #left do
+      if not left[i].gone and not left[j].gone and left[i].sum.diff + left[j].sum.diff == 0 then
+        left[i].gone, left[j].gone = true, true
+      end
+    end
+  end
+  table.sort(left, function(a, b) return (a.sum.at or math.huge) < (b.sum.at or math.huge) end)
+  for _, x in ipairs(left) do
+    -- The gold after is the one seen after that change: at logout the client may already answer 0.
+    if not x.gone then
+      recordEvent("money", { change = x.sum.diff, gold = x.sum.gold or m.last, window = x.window, at = x.sum.at })
+    end
+  end
+end
+
+local function onMoney()
+  local gold = plain(try(GetMoney))
+  if type(gold) ~= "number" then return end
+  if m.last == nil then m.last = gold; return end
+  local change = gold - m.last
+  m.last = gold
+  if change == 0 then return end
+  local sum = sumFor(windowNow())
+  sum.diff, sum.at, sum.gold = sum.diff + change, time(), gold
+  arm()
+end
+stream.onEvent = function(kind, payload)
+  local gold = GOLD[kind] and GOLD[kind](payload) or 0
+  if gold == 0 then return end
+  local sum = sumFor(windowNow())
+  sum.diff = sum.diff - gold
+  arm()
+end
+stream.beforeEnd = function() look(true) end     -- logout and /reload: what is left goes out with the rest
+
+alsoOn("PLAYER_LOGIN", function()
+  local gold = plain(try(GetMoney))
+  m.last, m.sums = type(gold) == "number" and gold or nil, {}
+end)
+alsoOn("PLAYER_MONEY", onMoney)
+for event, name in pairs(OPENS) do alsoOn(event, function() opened(name) end) end
+for event, name in pairs(CLOSES) do alsoOn(event, function() closed(name) end) end
+alsoOn("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", function(kind) opened(INTERACTION[plain(kind)]) end)
+alsoOn("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(kind) closed(INTERACTION[plain(kind)]) end)
+end
+moneyEvents()
 
 frame:SetScript("OnEvent", function(_, event, ...)
   local h = handlers[event]

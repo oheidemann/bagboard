@@ -240,6 +240,34 @@ a new part):
 
 For a character not logged in these are the last known values, each with its time.
 
+### Gold
+
+Every change of a character's gold has a cause: the events that move money carry it in their own fields, and a
+change none of them accounts for is a `money` event. So the events of a session add up exactly to its change in
+gold, the gold of its last reading (`char`'s `money`) less that of its first, and no change is counted twice. The
+money each event moved, in copper (+ received, - paid; fields missing count 0):
+
+| Event | Gold |
+|---|---|
+| `sell` | + `money` |
+| `buy`, `buyback`, `ahbuy` | - `price` |
+| `repair` | - `cost` (0 when `guild`) |
+| `flight`, `cancel` | - `cost` |
+| `post` | - `deposit` |
+| `ahsold`, `ahwon` | + `money` (`ahwon`'s `price` was paid at the purchase, its `ahbuy`) |
+| `turnin` | + `money` |
+| `loot` | + the `money` of its slots |
+| `mailsent` | - `money` - `postage` (`cod` is the receiver's to pay) |
+| `mailtaken` | + `money` - `cod` |
+| `money` | + `change` |
+
+The addon adds up, per window, the changes of gold and the money of the events (`moneyEvents()`); what is left in
+a window when it looks is a `money` event. A change in one window and an event of the same money in another cancel
+out. Whatever the events got wrong (a purchase the server refused, a price that was not what the merchant took), the
+`money` event makes up the difference, so the sum holds. What has no event of its own comes as `money`: a trainer's
+fee, a trade, a bid below the buyout, an outbid refund, the guild bank, a quest that costs gold. A crash loses the
+changes not yet looked at, as it loses events.
+
 ## Records
 
 | Type | Payload (besides `c`, `at`) | Unit or keyed fact | Key | Urgency | Trigger | What the helper does |
@@ -276,6 +304,7 @@ For a character not logged in these are the last known values, each with its tim
 | `rep` (event) | `faction` ID, `name`, `amount` the change (none for a faction seen for the first time, which has `new`), `value` the absolute standing after, `standing` the reaction after (1 Hated to 8 Exalted), `label` its name (`FACTION_STANDING_LABEL<n>`), `progress` and `of`: the points into that reaction and the reaction's size (Honored 3,275 of 12,000); and the place | event | none | rides along, at most 5 min | `UPDATE_FACTION`: every faction's standing read (`C_Reputation.GetFactionDataByIndex`, and `GetFactionDataByID` for those seen before, which a collapsed header hides) and compared with the last one seen in the session; never the chat text. `FACTION_STANDING_CHANGED(factionID)` (documented, unchecked on Forever) reads that one faction; both together give one event. The session's first reading is the baseline | journaled; `/events`, `/now` |
 | `skill` (event) | `skill` the skill line ID (only from `C_SkillInfo`), `name`, `rank` and `max` after, `amount` the rank's change (`new` for a skill line seen for the first time); and the place | event | none | rides along, at most 5 min | `SKILL_LINES_CHANGED`: every skill line (`C_SkillInfo.GetSkillLineInfo`, else the older `GetSkillLineInfo`, which has no ID) compared with the last one seen in the session; a change of rank or maximum is an event. The session's first reading is the baseline. Unchecked in the real client: `C_SkillInfo` | journaled; `/events`, `/now` |
 | `currency` (event) | `currency` the currency ID (3402 Merchant's Favor), `name`, `change`, `amount` after; and the place | event | none | rides along, at most 5 min | `CURRENCY_DISPLAY_UPDATE(currencyID, quantity, change)`, or without arguments (every currency read again: the currency list and 3402); the amount (`C_CurrencyInfo.GetCurrencyInfo`) compared with the last one seen in the session; a currency not seen before counts from its change. The login's reading is the baseline | journaled; `/events`, `/now` |
+| `money` (event) | `change` (copper, + received, - paid), `gold` (the gold after that change), `window` (the window it happened in: `merchant`, `trainer`, `mailbox`, `flightmaster`, `auctionhouse`, `bank` (also the guild's), `trade`, or `unknown`), and the place; `at` is the time of the change | event | none | rides along, at most 5 min | every change of the gold (`PLAYER_MONEY`, `GetMoney()`) that no other event accounts for (see "Gold"): looked at once neither the gold nor an event's money has changed for 10 s and no loot window or flight about to be recorded is open; at logout and `/reload` at once. The window: the one opened last and still open, else the one closed last within 2 s (`*_SHOW`/`*_CLOSED`, `TAXIMAP_OPENED`/`_CLOSED`, `BANKFRAME_OPENED`/`_CLOSED`, `PLAYER_INTERACTION_MANAGER_FRAME_SHOW`/`_HIDE` with its type). A trade's partner is never named. Unchecked in the real client: the order of the money and the events, and the windows' events | journaled; `/events`, `/now` |
 | `edit` | `id` item ID, `d` decision (`keep`, `forever`, `auction`, `toss`, `twink`, `craft`) or `""` for cleared; `at` is when it was changed | keyed fact | character, item | urgent | Alt+click menu, `/bb keep\|forever\|sell\|twink\|clear`, the sell guard's "Sell and unmark" | into the notes at once, through the in-game decisions guard |
 
 The guard for edits (`take_edits()`): per character, an edit older than the newest one taken over is dropped. From

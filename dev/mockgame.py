@@ -146,8 +146,13 @@ end
 function MODCLICK(link) MODHOOKS[#MODHOOKS](link) end
 -- Merchant: a buyback list that holds at most 12 sold items, and the confirm dialog.
 BUYBACK, POPUPS, StaticPopupDialogs = {}, {}, {}
--- sell(): a stack sold, price what the merchant paid for it (10c when not given).
-function sell(id, count, price) BUYBACK[#BUYBACK+1] = { id = id, count = count or 1, price = price or 10 }; if #BUYBACK > 12 then table.remove(BUYBACK, 1) end; fire("MERCHANT_UPDATE") end
+-- sell(): a stack sold, price what the merchant paid for it (10c when not given), added to the gold.
+function sell(id, count, price)
+  BUYBACK[#BUYBACK+1] = { id = id, count = count or 1, price = price or 10 }
+  if #BUYBACK > 12 then table.remove(BUYBACK, 1) end
+  MONEY = MONEY + (price or 10); fire("PLAYER_MONEY")
+  fire("MERCHANT_UPDATE")
+end
 function GetNumBuybackItems() return #BUYBACK end
 function GetBuybackItemLink(i) return BUYBACK[i] and ("|cffffffff|Hitem:" .. BUYBACK[i].id .. "::::|h[Item " .. BUYBACK[i].id .. "]|h|r") end
 function GetBuybackItemInfo(i) local b = BUYBACK[i]; if b then return "Item " .. b.id, 0, b.price, b.count end end
@@ -155,7 +160,7 @@ function BuybackItem(i)
   local b = BUYBACK[i]
   print("(mock) bought back item " .. b.id)
   table.remove(BUYBACK, i)
-  if MERCHANT and MERCHANT.open then MONEY = MONEY - b.price; putInBags(b.id, b.count) end
+  if MERCHANT and MERCHANT.open then MONEY = MONEY - b.price; putInBags(b.id, b.count); fire("PLAYER_MONEY") end
   fire("MERCHANT_UPDATE")
 end
 function StaticPopup_Show(which, a, b, data) local p = { which = which, data = data }; POPUPS[#POPUPS+1] = p; print("(mock) dialog: " .. StaticPopupDialogs[which].text:format(a, b):gsub("\n", " ")); return p end
@@ -211,6 +216,7 @@ function TakeTaxiNode(i)
   local n = taxiNode(i)
   if not n or n.type ~= "REACHABLE" then return end
   C_Timer.After(0.2, function()
+    if (n.cost or 0) > 0 then MONEY = MONEY - n.cost; fire("PLAYER_MONEY") end
     TAXI.open, PLACE.taxi = false, true
     fire("TAXIMAP_CLOSED")
     fire("PLAYER_CONTROL_LOST")
@@ -265,7 +271,15 @@ function LootSlotHasItem(i) local s = lootSlot(i); return s ~= nil and s.kind ==
 function IsFishingLoot() return LOOT and LOOT.fishing or false end
 function openLoot(window, autoloot, fromItem)
   LOOT = window
-  local function takeAll() for i, s in ipairs(LOOT.slots) do if not s.taken then s.taken = true; fire("LOOT_SLOT_CLEARED", i) end end end
+  local function takeAll()
+    for i, s in ipairs(LOOT.slots) do
+      if not s.taken then
+        s.taken = true
+        if s.copper then MONEY = MONEY + s.copper; fire("PLAYER_MONEY") end
+        fire("LOOT_SLOT_CLEARED", i)
+      end
+    end
+  end
   fire("LOOT_READY", autoloot)
   if autoloot then takeAll() end         -- fast autoloot: the window is empty before LOOT_OPENED
   fire("LOOT_OPENED", autoloot, fromItem)
@@ -319,7 +333,6 @@ C_Container = {
     local s = BAGS[bag] and BAGS[bag][slot]
     if not (s and MERCHANT.open) then return end
     BAGS[bag][slot] = false
-    MONEY = MONEY + ITEMS[s[1]][9] * s[2]
     sell(s[1], s[2], ITEMS[s[1]][9] * s[2])
     fire("BAG_UPDATE_DELAYED")
   end,
@@ -691,6 +704,7 @@ local function deposit(id, duration, quantity) return math.floor(ITEMS[id][9] * 
 local function post(loc, duration, quantity, bid, buyout)
   local id = C_Item.GetItemID(loc)
   C_Timer.After(AH_LAG, function()
+    MONEY = MONEY - deposit(id, duration, quantity); fire("PLAYER_MONEY")
     local s = at(loc)
     s[2] = s[2] - quantity
     if s[2] <= 0 then BAGS[loc.bag][loc.slot] = false end
@@ -724,6 +738,8 @@ C_AuctionHouse = {
     C_Timer.After(AH_LAG, function()
       local a, i = owned(id)
       if not a then return end
+      local fee = C_AuctionHouse.GetCancelCost(id)
+      if fee > 0 then MONEY = MONEY - fee; fire("PLAYER_MONEY") end
       table.remove(AH.owned, i)
       fire("AUCTION_CANCELED", id)
       fire("OWNED_AUCTIONS_UPDATED")
@@ -735,6 +751,7 @@ C_AuctionHouse = {
     C_Timer.After(AH_LAG, function()
       if not (a and a.buyoutAmount and amount >= a.buyoutAmount) then return end
       AH.listings[id] = nil
+      MONEY = MONEY - amount; fire("PLAYER_MONEY")
       if AH.messages.item then fire("AUCTION_HOUSE_PURCHASE_COMPLETED", id) end
       if AH.messages.itemid then fire("ITEM_PURCHASED", a.itemKey.itemID) end
     end)
@@ -744,6 +761,7 @@ C_AuctionHouse = {
   end,
   ConfirmCommoditiesPurchase = function(id, quantity)
     C_Timer.After(AH_LAG, function()
+      MONEY = MONEY - (AH.commodity[id] or 0) * quantity; fire("PLAYER_MONEY")
       if AH.messages.commodity then fire("COMMODITY_PURCHASE_SUCCEEDED") end
       if AH.messages.commodityid then fire("COMMODITY_PURCHASED", id, quantity) end
     end)
@@ -784,6 +802,53 @@ function AH_MAIL(kind, item, count, price, buyer)
   return 1
 end
 """
+
+# Windows where gold changes without an event of its own (ticket 08), run after AUCTION_HOUSE:
+#   openTrainer() / closeTrainer()      TRAINER_SHOW / TRAINER_CLOSED and the interaction frame (Trainer, 7);
+#                                       BuyTrainerService(i) pays TRAINER.services[i].cost a moment later
+#   openTrade(name) / trade(money)      a trade with another player (TRADE_SHOW and the interaction frame,
+#                                       TradePartner 1; the partner is the unit "npc"); trade(money) completes it:
+#                                       both accept, the window closes, and the gold changes a moment after
+#                                       (money > 0: received, < 0: given)
+MONEY_WINDOWS = r'''
+for _, e in ipairs({ "TRAINER_SHOW", "TRAINER_CLOSED", "TRADE_SHOW", "TRADE_CLOSED", "TRADE_REQUEST",
+  "TRADE_ACCEPT_UPDATE", "TRADE_MONEY_CHANGED", "PLAYER_TRADE_MONEY", "UI_INFO_MESSAGE",
+  "GUILDBANKFRAME_OPENED", "GUILDBANKFRAME_CLOSED" }) do KNOWN_EVENTS[e] = 1 end
+TRAINER = { name = "Kray", guid = "Creature-0-5250-1-17-3347-00004A1B2D", open = false,
+  services = { { name = "Alchimie (Experte)", cost = 5000 }, { name = "Heiltrank", cost = 250 } } }
+function openTrainer()
+  NPC, TRAINER.open, UNIT_GUIDS.npc = TRAINER, true, TRAINER.guid
+  fire("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", 7); fire("TRAINER_SHOW")
+end
+function closeTrainer()
+  NPC, TRAINER.open, UNIT_GUIDS.npc = nil, false, nil
+  fire("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", 7); fire("TRAINER_CLOSED")
+end
+function GetNumTrainerServices() return TRAINER.open and #TRAINER.services or 0 end
+function GetTrainerServiceCost(i) local s = TRAINER.open and TRAINER.services[i]; return s and s.cost or 0 end
+function BuyTrainerService(i)
+  local s = TRAINER.open and TRAINER.services[i]
+  if not s or s.cost > MONEY then return end
+  C_Timer.After(0.2, function() MONEY = MONEY - s.cost; fire("PLAYER_MONEY") end)
+end
+TRADE = nil
+function openTrade(name)
+  TRADE = { name = name }
+  NPC, UNIT_GUIDS.npc = TRADE, "Player-5208-0F00BA44"
+  fire("TRADE_REQUEST", name)
+  fire("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", 1); fire("TRADE_SHOW")
+end
+function GetTargetTradeMoney() return TRADE and math.max(TRADE.money or 0, 0) or 0 end
+function GetPlayerTradeMoney() return TRADE and math.max(-(TRADE.money or 0), 0) or 0 end
+function trade(money)
+  TRADE.money = money
+  fire("TRADE_MONEY_CHANGED")
+  fire("TRADE_ACCEPT_UPDATE", 1, 1)
+  TRADE, NPC, UNIT_GUIDS.npc = nil, nil, nil
+  fire("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", 1); fire("TRADE_CLOSED")
+  C_Timer.After(0.3, function() MONEY = MONEY + money; fire("PLAYER_MONEY") end)
+end
+'''
 
 # Auctionator's event bus and its selling tab's post (internal, ticket 04): AUCTIONATOR_POST posts a stack the way
 # Auctionator's SaleItem:PostItem does, then fires "selling_auction_created".
@@ -873,6 +938,7 @@ function GetQuestReward(choice)
   local o = OFFER; if not o then return end
   C_Timer.After(0.2, function()
     LOG[o.id] = nil
+    if (o.money or 0) ~= 0 then MONEY = MONEY + o.money; fire("PLAYER_MONEY") end
     fire("QUEST_TURNED_IN", o.id, o.xp or 0, o.money or 0)
     fire("QUEST_REMOVED", o.id, false)
     for _, c in ipairs(o.currencies or {}) do gainCurrency(c[1], c[2]) end
@@ -1013,6 +1079,7 @@ class Game:
         lua.execute(PROGRESS)
         lua.execute(MAIL_AND_CRAFT)
         lua.execute(AUCTION_HOUSE)
+        lua.execute(MONEY_WINDOWS)
         g = lua.globals()
         g.NOW, g.BOOT, g.ECHO = self._now, self._boot, self.echo
         g.CHAR.name, g.CHAR.realm = self.name, self.realm
@@ -1200,7 +1267,7 @@ class Game:
                 copper = slot["money"]
                 coins = [(copper // 10000, "Gold"), (copper // 100 % 100, "Silber"), (copper % 100, "Kupfer")]
                 text = "\n".join("%d %s" % (n, unit) for n, unit in coins if n)
-                rows.append("{ kind = 2, text = %s, sources = { %s } }" % (lua_string(text), sources))
+                rows.append("{ kind = 2, text = %s, copper = %d, sources = { %s } }" % (lua_string(text), copper, sources))
             elif "currency" in slot:
                 rows.append("{ kind = 3, id = %d, n = %d, sources = { %s } }" % (slot["currency"], slot["n"], sources))
             else:
