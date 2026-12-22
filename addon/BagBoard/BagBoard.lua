@@ -72,6 +72,38 @@ local function plain(v)
   return v
 end
 
+-- The client's clock (GetTime(): seconds, with fractions), 0 where it does not answer.
+local function gameTime() return tonumber(plain(try(GetTime))) or 0 end
+
+-- Runs fn after that many seconds, protected (an error goes to BagBoardDB.lastError, for /bb). False where the
+-- client has no timer.
+local function later(seconds, fn)
+  if not (type(C_Timer) == "table" and type(C_Timer.After) == "function") then return false end
+  return (pcall(C_Timer.After, seconds, function()
+    local ok, err = pcall(fn)
+    if not ok and DB then DB.lastError = tostring(err) end
+  end))
+end
+
+-- A number above 0 (copper, a count, an ID), else nil.
+local function positive(v) v = plain(v); return type(v) == "number" and v > 0 and v or nil end
+
+-- The item ID of an item link (or of any text holding one), else nil.
+local function linkID(link)
+  link = plain(link)
+  return type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+end
+
+-- The game events the addon listens to. handlers[event] is the addon's own handler of an event (one each);
+-- alsoOn(event, fn) adds a further one that runs after it, protected, in the order added. A part of the addon in a
+-- function of its own (see "Modules" below) listens only through alsoOn, so that no part replaces another's handler,
+-- whatever the order of the file. The frame registers every event of both at the end of the file.
+local handlers, listeners = {}, {}
+local function alsoOn(event, fn)
+  listeners[event] = listeners[event] or {}
+  table.insert(listeners[event], fn)
+end
+
 ---------------------------------------------------------------------------
 -- The stream: records written into the client's own log, <game>/Logs/General.log, through C_Log.LogMessage while
 -- the game runs. The helper reads the file as it grows, so a change reaches it within seconds instead of at the
@@ -240,7 +272,7 @@ local schedule
 local function flush(force)
   stream.flushAt = nil
   if #stream.pending == 0 and not force then return end
-  local now = GetTime and GetTime() or 0
+  local now = gameTime()
   if not force and stream.lastPad and now - stream.lastPad < PAD_GAP then
     schedule(stream.lastPad + PAD_GAP - now)
     return
@@ -264,11 +296,10 @@ end
 
 -- A flush in delay seconds, unless one comes sooner anyway.
 schedule = function(delay)
-  if not (GetTime and C_Timer) then return end
-  local due = GetTime() + delay
+  local due = gameTime() + delay
   if stream.flushAt and stream.flushAt <= due then return end
   stream.flushAt = due
-  C_Timer.After(delay, function() if stream.flushAt == due then flush() end end)
+  if not later(delay, function() if stream.flushAt == due then flush() end end) then stream.flushAt = nil end
 end
 
 -- Queues one record. payload: a table of plain data; c (this character) and at (now) are added unless set.
@@ -374,9 +405,8 @@ local function recordEvent(kind, fields)
     payload.map, payload.x, payload.y = nil, nil, nil
   end
   local seq = nextSeq()
-  local now = GetTime and GetTime() or 0
   stream.pending[#stream.pending + 1] = { kind = kind, session = DB.session, seq = seq, payload = payload,
-    event = true, due = now + EVENT_WAIT }
+    event = true, due = gameTime() + EVENT_WAIT }
   keepEvent(kind, seq, payload)
   stream.events = stream.events + 1
   if stream.onEvent then pcall(stream.onEvent, kind, payload) end      -- the money an event accounts for
@@ -413,7 +443,14 @@ end
 -- (signal: "taxi", "control"), to learn whether this client has it. The flight is kept in DB.flights[character]
 -- until it lands, so that a new session (/reload in the air) keeps watching; one that finds it landed at login
 -- (logged out in the air, a crash) records the landing there (signal "login", no duration).
--- In a function of its own (a function may have at most 200 locals); the handlers below call travel.X.
+--
+-- Modules. Lua 5.1 allows a function at most 200 local variables, and the main chunk is near that limit. So each
+-- part of the event code is a module, always written the same way:
+--     local name = (function()
+--     ... its own locals and functions; its game events through alsoOn() ...
+--       return { the functions the rest of the file calls (none: {}) }
+--     end)()
+-- One local in the main chunk per module; its state stays inside. travel: flights, binding, death.
 local travel = (function()
 local FLIGHT_START = 10          -- seconds after taking a taxi node within which the taxi must be on
 local CONTROL_SLACK = 2          -- a control event this many seconds before the taxi check saw the landing counts
@@ -453,7 +490,7 @@ local function landed(signal)
   if key then lastZone = key end           -- the landing says where the character is; no zone event for it again
   fields.to = f.to
   if f.to then fields.arrived = atDestination(f.to) end
-  if signal == "taxi" and f.controlAt and (GetTime() - f.controlAt) <= CONTROL_SLACK then signal = "control" end
+  if signal == "taxi" and f.controlAt and (gameTime() - f.controlAt) <= CONTROL_SLACK then signal = "control" end
   if signal ~= "login" and type(f.at) == "number" then fields.took = time() - f.at end
   fields.signal = signal
   if f.session and f.session ~= DB.session then fields.resumed = true end
@@ -476,7 +513,7 @@ local function watchFlight()
     if not f.recorded then recordFlight() end
   elseif f.recorded then
     landed("taxi")
-  elseif GetTime() - f.started >= FLIGHT_START then
+  elseif gameTime() - f.started >= FLIGHT_START then
     stopWatching()                           -- never took off
   end
 end
@@ -492,7 +529,7 @@ local function onTakeTaxiNode(slot)
   local to = plain(try(TaxiNodeName, slot))
   local map, x, y = placeNow()
   flight = { from = currentTaxiNode(), to = type(to) == "string" and to ~= "INVALID" and to or nil,
-             cost = tonumber(plain(try(TaxiNodeCost, slot))), at = time(), started = GetTime(), map = map, x = x, y = y }
+             cost = tonumber(plain(try(TaxiNodeCost, slot))), at = time(), started = gameTime(), map = map, x = x, y = y }
   startWatching()
   watchFlight()
 end
@@ -511,7 +548,7 @@ local function resumeFlight()
   if try(UnitOnTaxi, "player") then
     saved = type(saved) == "table" and saved or {}
     flight = { from = saved.from, to = saved.to, cost = saved.cost, at = saved.at, session = saved.session or "",
-               recorded = true, started = GetTime() }
+               recorded = true, started = gameTime() }
     startWatching()
   elseif type(saved) == "table" then
     flight = { to = saved.to, at = saved.at, session = saved.session, recorded = true }
@@ -521,7 +558,7 @@ end
 
 local function onControlGained()
   if not (flight and flight.recorded) then return end
-  if try(UnitOnTaxi, "player") then flight.controlAt = GetTime() else landed("control") end
+  if try(UnitOnTaxi, "player") then flight.controlAt = gameTime() else landed("control") end
 end
 
 -- The hearthstone bound to an inn: bind with the inn's name (GetBindLocation, a moment later, once it has changed).
@@ -580,7 +617,8 @@ local function deadAtLogin()
 end
   -- A node taken whose flight is not recorded yet: its cost is paid, the flight event comes within FLIGHT_START.
   local function pending() return flight ~= nil and not flight.recorded end
-  return { pending = pending, resumeFlight = resumeFlight, deadAtLogin = deadAtLogin, onControlGained = onControlGained, noteBind = noteBind, noteDeath = noteDeath, noteAlive = noteAlive }
+  return { pending = pending, resumeFlight = resumeFlight, deadAtLogin = deadAtLogin, onControlGained = onControlGained,
+           noteBind = noteBind, noteDeath = noteDeath, noteAlive = noteAlive }
 end)()
 
 -- Loot and kills (events loot and kill, docs/stream.md). Only the player's own loot window fires the loot events,
@@ -610,11 +648,12 @@ local castTarget
 local CAST_KEEP = 10            -- seconds a cast target counts for the next loot window
 
 local function isPlayerName(name)
-  if name == UnitName("player") or try(UnitIsPlayer, name) or try(UnitInParty, name) or try(UnitInRaid, name) then
+  if name == plain(try(UnitName, "player")) or plain(try(UnitIsPlayer, name)) or plain(try(UnitInParty, name))
+     or plain(try(UnitInRaid, name)) then
     return true
   end
   for _, unit in ipairs({ "target", "focus", "mouseover", "targettarget" }) do
-    if try(UnitIsPlayer, unit) and plain(try(UnitName, unit)) == name then return true end
+    if plain(try(UnitIsPlayer, unit)) and plain(try(UnitName, unit)) == name then return true end
   end
   return false
 end
@@ -626,7 +665,7 @@ local function noteCast(unit, target)
     castTarget = nil
     return
   end
-  castTarget = { name = target, t = GetTime and GetTime() or 0 }
+  castTarget = { name = target, t = gameTime() }
 end
 
 -- One source of a loot window, from a GUID: {kind = "creature", npc, name}, {kind = "object", id, name},
@@ -637,7 +676,7 @@ local function lootSource(guid)
     return { kind = "creature", npc = id, name = guidName(guid) }
   elseif kind == "GameObject" then
     local name = guidName(guid)
-    if not name and castTarget and (GetTime and GetTime() or 0) - castTarget.t <= CAST_KEEP then name = castTarget.name end
+    if not name and castTarget and gameTime() - castTarget.t <= CAST_KEEP then name = castTarget.name end
     return { kind = "object", id = id, name = name }
   elseif kind == "Item" then
     return { kind = "item", item = plain(C_Item and try(C_Item.GetItemIDByGUID, guid)) }
@@ -675,8 +714,7 @@ local function readLoot(fromItem)
     count, currencyID = plain(count), plain(currencyID)
     local slot
     if kind == 1 then
-      local link = plain(try(GetLootSlotLink, i))
-      local id = type(link) == "string" and tonumber(link:match("item:(%d+)"))
+      local id = linkID(try(GetLootSlotLink, i))
       if id then slot = { item = id, n = type(count) == "number" and count or 1 } end
     elseif kind == 2 then
       local copper = coinText(plain(name))
@@ -782,7 +820,7 @@ local function endSession()
     records[#records + 1] = { kind = "end", session = DB.session, seq = seq,
       payload = { c = charKey, at = time(), sent = stream.sent + #records + 1, last = seq } }
   end
-  writeRecords(records, GetTime and GetTime() or 0)
+  writeRecords(records, gameTime())
 end
 
 ---------------------------------------------------------------------------
@@ -1226,7 +1264,7 @@ local function scanMerchant()
         local _, value, link, name = try(GetMerchantItemCostItem, i, k)
         value, link = plain(value), plain(link)
         if type(value) == "number" and type(link) == "string" then
-          local currency, item = tonumber(link:match("currency:(%d+)")), tonumber(link:match("item:(%d+)"))
+          local currency, item = tonumber(link:match("currency:(%d+)")), linkID(link)
           if currency or item then
             entry.c = entry.c or {}
             entry.c[#entry.c + 1] = { currency or 0, item or 0, value }
@@ -1803,7 +1841,7 @@ local function onTooltipItem(tooltip, data)
   if not itemID and tooltip.GetItem then
     local _, link = try(tooltip.GetItem, tooltip)
     link = plain(link)
-    itemID = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+    itemID = linkID(link)
   end
   if itemID then addNoteLines(tooltip, itemID) end
 end
@@ -1846,7 +1884,7 @@ local function itemIDOf(info)
   local id = plain(info.itemID)
   if type(id) == "number" then return id end
   local link = plain(info.itemLink)
-  return type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+  return linkID(link)
 end
 
 -- The badge: a gold coin where the item goes to auction (with the number where it is only part of what is
@@ -1904,22 +1942,19 @@ local function hookAuctionator()
 end
 
 ---------------------------------------------------------------------------
--- Auction house events (docs/stream.md, "Records"): post, cancel, ahbuy, and the auction house's mail as it is
--- taken (ahsold, ahexpired, ahwon). Gold in copper. Never another player's name: the owned auctions' and the
--- listings' bidder and the invoices' player are never read into anything kept.
+-- Auction house events (docs/stream.md, "Records"): post, cancel and ahbuy (its mail, ahsold, ahexpired and ahwon,
+-- is the mail module's). Gold in copper. Never another player's name: the owned auctions' and the listings' bidder
+-- are never read into anything kept.
 ---------------------------------------------------------------------------
 
--- In a function of its own (a function may have at most 200 locals); hookAuctionHouse runs at PLAYER_LOGIN.
-local hookAuctionHouse = (function()
-local ahFrame = CreateFrame("Frame")
-local ahHandlers = {}
+-- A module (see "Modules" above travel); auctionHouse.hook runs at PLAYER_LOGIN. The auction house's mail is the
+-- mail module's (below).
+local auctionHouse = (function()
 local DURATION_HOURS = { 12, 24, 48 }            -- the post functions' duration index
 
-local function linkID(link) return type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil end
 local function maxStack(itemID)
   return select(8, try(C_Item and C_Item.GetItemInfo or GetItemInfo, itemID))
 end
-local function copperOf(v) v = plain(v); return type(v) == "number" and v > 0 and v or nil end
 
 -- Posting. A hook on each post function notes the post (item and deposit read while the location still holds the
 -- item); it is recorded when the auction house says it created the auction (AUCTION_HOUSE_AUCTION_CREATED), when
@@ -1929,19 +1964,19 @@ local POST_WAIT, POST_SAME = 5, 60
 local posts = {}                 -- noted posts, oldest first: { fields, sig, recorded, t }
 local function recordPost(p)
   if p.recorded then return end
-  p.recorded, p.t = true, GetTime()
+  p.recorded, p.t = true, gameTime()
   recordEvent("post", p.fields)
 end
 local function notePost(confirm, loc, duration, quantity, bid, buyout, commodity)
-  local item = plain(try(C_Item.GetItemID, loc)) or linkID(plain(try(C_Item.GetItemLink, loc)))
+  local item = plain(try(C_Item.GetItemID, loc)) or linkID(try(C_Item.GetItemLink, loc))
   duration, quantity = plain(duration), plain(quantity)
   if type(item) ~= "number" or type(quantity) ~= "number" then return end
   local deposit = commodity and try(C_AuctionHouse.CalculateCommodityDeposit, item, duration, quantity)
     or not commodity and try(C_AuctionHouse.CalculateItemDeposit, loc, duration, quantity)
-  local fields = { item = item, count = quantity, bid = copperOf(bid), buyout = copperOf(buyout),
+  local fields = { item = item, count = quantity, bid = positive(bid), buyout = positive(buyout),
     duration = DURATION_HOURS[duration], deposit = plain(deposit) }
   local sig = table.concat({ item, quantity, tostring(fields.bid), tostring(fields.buyout), tostring(duration) }, ":")
-  local now = GetTime()
+  local now = gameTime()
   for i = #posts, 1, -1 do
     if now - posts[i].t > POST_SAME then table.remove(posts, i) end
   end
@@ -1952,22 +1987,22 @@ local function notePost(confirm, loc, duration, quantity, bid, buyout, commodity
   end
   local p = { fields = fields, sig = sig, t = now }
   posts[#posts + 1] = p
-  C_Timer.After(POST_WAIT, function() pcall(recordPost, p) end)
+  later(POST_WAIT, function() recordPost(p) end)
 end
-function ahHandlers.AUCTION_HOUSE_AUCTION_CREATED()
+alsoOn("AUCTION_HOUSE_AUCTION_CREATED", function()
   for _, p in ipairs(posts) do
     if not p.recorded then recordPost(p); return end
   end
-end
+end)
 -- Auctionator's message: { itemLink, quantity, buyoutAmount (per piece for a commodity), bidAmount }.
 local function auctionatorPosted(data)
   if type(data) ~= "table" then return end
-  local item, quantity = linkID(plain(data.itemLink)), plain(data.quantity)
+  local item, quantity = linkID(data.itemLink), plain(data.quantity)
   if type(item) ~= "number" or type(quantity) ~= "number" then return end
   for _, p in ipairs(posts) do
     if not p.recorded and p.fields.item == item and p.fields.count == quantity then recordPost(p); return end
   end
-  local buyout, bid = copperOf(data.buyoutAmount), copperOf(data.bidAmount)
+  local buyout, bid = positive(data.buyoutAmount), positive(data.bidAmount)
   if buyout and not bid and (maxStack(item) or 1) > 1 then buyout = buyout * quantity end
   recordEvent("post", { item = item, count = quantity, bid = bid, buyout = buyout })
 end
@@ -1993,25 +2028,25 @@ local cancels = {}               -- auctionID -> fields
 local function noteCancel(auctionID)
   auctionID = plain(auctionID)
   if type(auctionID) ~= "number" then return end
-  local fields = { auction = auctionID, cost = copperOf(try(C_AuctionHouse.GetCancelCost, auctionID)) }
+  local fields = { auction = auctionID, cost = positive(try(C_AuctionHouse.GetCancelCost, auctionID)) }
   for i = 1, plain(try(C_AuctionHouse.GetNumOwnedAuctions)) or 0 do
     local a = try(C_AuctionHouse.GetOwnedAuctionInfo, i)
     if type(a) == "table" and plain(a.auctionID) == auctionID then
       fields.item = itemIDOf(a)
       fields.count = plain(a.quantity)
-      fields.bid, fields.buyout = copperOf(a.bidAmount), copperOf(a.buyoutAmount)
+      fields.bid, fields.buyout = positive(a.bidAmount), positive(a.buyoutAmount)
       break
     end
   end
   cancels[auctionID] = fields
 end
-function ahHandlers.AUCTION_CANCELED(auctionID)
+alsoOn("AUCTION_CANCELED", function(auctionID)
   auctionID = plain(auctionID)
   local fields = cancels[auctionID]
   if not fields then return end
   cancels[auctionID] = nil
   recordEvent("cancel", fields)
-end
+end)
 
 -- Buying. An item auction is bought out with PlaceBid (a bid at least the buyout), a commodity with
 -- StartCommoditiesPurchase, its price quote (COMMODITY_PRICE_UPDATED) and ConfirmCommoditiesPurchase. Clients differ
@@ -2035,7 +2070,7 @@ local function noteBid(auctionID, amount)
   auctionID, amount = plain(auctionID), plain(amount)
   local a = try(C_AuctionHouse.GetAuctionInfoByID, auctionID)
   if type(a) ~= "table" or type(amount) ~= "number" then return end
-  local buyout = copperOf(a.buyoutAmount)
+  local buyout = positive(a.buyoutAmount)
   if not buyout or amount < buyout then return end       -- a bid, not a purchase
   local count = plain(a.quantity)
   buys[#buys + 1] = { auction = auctionID, item = itemIDOf(a), count = type(count) == "number" and count or 1,
@@ -2046,7 +2081,7 @@ local function bought(i)
   recordEvent("ahbuy", fields)
   return fields
 end
-function ahHandlers.AUCTION_HOUSE_PURCHASE_COMPLETED(auctionID)
+alsoOn("AUCTION_HOUSE_PURCHASE_COMPLETED", function(auctionID)
   auctionID = plain(auctionID)
   if isTwin("AUCTION_HOUSE_PURCHASE_COMPLETED", auctionID) then return end
   for i, b in ipairs(buys) do
@@ -2056,8 +2091,8 @@ function ahHandlers.AUCTION_HOUSE_PURCHASE_COMPLETED(auctionID)
       return
     end
   end
-end
-function ahHandlers.ITEM_PURCHASED(itemID)
+end)
+alsoOn("ITEM_PURCHASED", function(itemID)
   itemID = plain(itemID)
   if isTwin("ITEM_PURCHASED", itemID) then return end
   for i, b in ipairs(buys) do
@@ -2066,15 +2101,15 @@ function ahHandlers.ITEM_PURCHASED(itemID)
       return
     end
   end
-end
+end)
 local function noteCommodity(itemID, quantity)
   itemID, quantity = plain(itemID), plain(quantity)
   if type(itemID) ~= "number" or type(quantity) ~= "number" then return end
   quote = { item = itemID, count = quantity }
 end
-function ahHandlers.COMMODITY_PRICE_UPDATED(unitPrice, totalPrice)
-  if quote then quote.price = copperOf(totalPrice) end
-end
+alsoOn("COMMODITY_PRICE_UPDATED", function(unitPrice, totalPrice)
+  if quote then quote.price = positive(totalPrice) end
+end)
 local function confirmCommodity(itemID, quantity)
   itemID, quantity = plain(itemID), plain(quantity)
   if not (quote and quote.item == itemID) then quote = { item = itemID } end
@@ -2091,97 +2126,19 @@ local function commodityBought(count)
   recordEvent("ahbuy", fields)
   return fields
 end
-function ahHandlers.COMMODITY_PURCHASE_SUCCEEDED()
+alsoOn("COMMODITY_PURCHASE_SUCCEEDED", function()
   if isTwin("COMMODITY_PURCHASE_SUCCEEDED", 0) or not commodity then return end
   expectTwin("COMMODITY_PURCHASED", commodityBought().item)
-end
-function ahHandlers.COMMODITY_PURCHASED(itemID, quantity)
+end)
+alsoOn("COMMODITY_PURCHASED", function(itemID, quantity)
   itemID = plain(itemID)
   if isTwin("COMMODITY_PURCHASED", itemID) or not (commodity and commodity.item == itemID) then return end
   commodityBought(plain(quantity))
   expectTwin("COMMODITY_PURCHASE_SUCCEEDED", 0)
-end
-function ahHandlers.COMMODITY_PURCHASE_FAILED() commodity = nil end
-
--- The auction house's mail, recorded as it is taken (TakeInboxMoney, TakeInboxItem, AutoLootMailItem, read in their
--- hooks while the mail still holds what was taken): a sale (ahsold: the money received, and from the invoice the
--- price, deposit and cut), an expired auction (ahexpired: the items back), a won one (ahwon: the items, the price).
--- The invoice (GetInboxInvoiceInfo) tells sale and win apart; without one, the subject does, matched against the
--- client's own strings (AUCTION_SOLD_MAIL_SUBJECT and so on). The invoice's third value is the other player's name:
--- it is never kept. A sale whose money is still pending (seller_temp_invoice) is recorded when its money comes.
-local MAIL_SUBJECTS = { AUCTION_SOLD_MAIL_SUBJECT = "ahsold", AUCTION_EXPIRED_MAIL_SUBJECT = "ahexpired",
-  AUCTION_WON_MAIL_SUBJECT = "ahwon" }
-local MAIL_SAME = 10             -- the same mail taken again this soon (clicked twice before the server answered)
-local mailsTaken = {}            -- { sig, days, t }
-local function itemByName(name)
-  if type(name) ~= "string" or name == "" then return nil end
-  return linkID(plain(select(2, try(C_Item and C_Item.GetItemInfo or GetItemInfo, name))))
-end
-local function auctionMail(index, what)
-  local _, _, _, subject, mailMoney, _, daysLeft, itemCount = try(GetInboxHeaderInfo, index)
-  subject, mailMoney, daysLeft = plain(subject), plain(mailMoney), plain(daysLeft)
-  if type(subject) ~= "string" then return end
-  local invoiceType, itemName, _, bid, _, deposit, cut, _, _, _, count = try(GetInboxInvoiceInfo, index)
-  invoiceType = plain(invoiceType)
-  if invoiceType == "seller_temp_invoice" then return end
-  local kind = invoiceType == "seller" and "ahsold" or invoiceType == "buyer" and "ahwon" or nil
-  local named
-  for global, k in pairs(MAIL_SUBJECTS) do
-    local pattern = formatPattern(rawget(_G, global))
-    local name = pattern and subject:match(pattern)
-    if name and (not kind or kind == k) then kind, named = k, name end
-  end
-  if not kind or (kind == "ahsold") ~= (what ~= "item") and what ~= "all" then return end
-  if kind == "ahsold" and not (type(mailMoney) == "number" and mailMoney > 0) then return end
-  local now = GetTime()
-  local sig = table.concat({ subject, tostring(mailMoney), tostring(plain(itemCount)) }, "|")
-  for i = #mailsTaken, 1, -1 do
-    local m = mailsTaken[i]
-    if now - m.t > MAIL_SAME then
-      table.remove(mailsTaken, i)
-    elseif m.sig == sig and (type(daysLeft) ~= "number" or type(m.days) ~= "number" or math.abs(m.days - daysLeft) < 0.001) then
-      return
-    end
-  end
-  mailsTaken[#mailsTaken + 1] = { sig = sig, days = daysLeft, t = now }
-  local fields = {}
-  if kind == "ahsold" then
-    itemName = plain(itemName)
-    fields.item = itemByName(itemName) or itemByName(named)
-    fields.name = not fields.item and (itemName or named) or nil
-    count = plain(count)
-    fields.count = type(count) == "number" and count or nil
-    fields.money, fields.price, fields.deposit, fields.cut = mailMoney, copperOf(bid), copperOf(deposit), copperOf(cut)
-  else
-    local n = 0
-    for a = 1, rawget(_G, "ATTACHMENTS_MAX_RECEIVE") or 16 do
-      local _, id, _, c = try(GetInboxItem, index, a)
-      id, c = plain(id), plain(c)
-      if type(id) == "number" then
-        fields.item = fields.item or id
-        if id == fields.item then n = n + (type(c) == "number" and c or 1) end
-      end
-    end
-    fields.count = n > 0 and n or nil
-    if not fields.item then fields.item, fields.name = itemByName(named), not itemByName(named) and named or nil end
-    fields.money = copperOf(mailMoney)
-    if kind == "ahwon" then fields.price = copperOf(bid) end
-  end
-  recordEvent(kind, fields)
-end
-local function hookAuctionMail()
-  local function hook(name, what)
-    if type(_G[name]) == "function" then
-      hooksecurefunc(name, function(index) pcall(auctionMail, plain(index), what) end)
-    end
-  end
-  hook("TakeInboxMoney", "money")
-  hook("TakeInboxItem", "item")
-  hook("AutoLootMailItem", "all")
-end
+end)
+alsoOn("COMMODITY_PURCHASE_FAILED", function() commodity = nil end)
 
 local function hookAuctionHouse()
-  pcall(hookAuctionMail)
   local ah = _G.C_AuctionHouse
   if type(ah) ~= "table" then return end
   local function hook(name, fn)
@@ -2197,18 +2154,12 @@ local function hookAuctionHouse()
   hook("ConfirmCommoditiesPurchase", confirmCommodity)
   pcall(listenToAuctionator)
 end
-function ahHandlers.AUCTION_HOUSE_SHOW()
+alsoOn("AUCTION_HOUSE_SHOW", function()
   pcall(listenToAuctionator)
   buys, quote, commodity, twins = {}, nil, nil, {}
-end
-
-ahFrame:SetScript("OnEvent", function(_, event, ...)
-  local h = ahHandlers[event]
-  if h then pcall(h, ...) end
 end)
--- Its own frame, so that the auction house's events never clash with other handlers of the same events.
-for event in pairs(ahHandlers) do pcall(ahFrame.RegisterEvent, ahFrame, event) end
-  return hookAuctionHouse
+
+  return { hook = hookAuctionHouse }
 end)()
 
 ---------------------------------------------------------------------------
@@ -2262,7 +2213,7 @@ end
 local function onModifiedItemClick(link)
   if not (IsAltKeyDown and IsAltKeyDown()) or (IsShiftKeyDown and IsShiftKeyDown()) or (IsControlKeyDown and IsControlKeyDown()) then return end
   link = plain(link)
-  local itemID = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+  local itemID = linkID(link)
   if itemID and not decisionMenu(itemID, link) then
     out("no menu on this client. Point at the item and type /bb keep, forever, sell, twink or clear.")
   end
@@ -2270,13 +2221,13 @@ end
 
 -- For /bb keep and the like: the item linked behind the command, otherwise the one under the mouse.
 local function commandItem(rest)
-  local id = tonumber(rest:match("item:(%d+)"))
+  local id = linkID(rest)
   if id then return id, rest:match("(|c.-|h|r)") end
   local link
   if TooltipUtil and TooltipUtil.GetDisplayedItem then _, link = try(TooltipUtil.GetDisplayedItem, GameTooltip) end
   if not link and GameTooltip and GameTooltip.GetItem then _, link = try(GameTooltip.GetItem, GameTooltip) end
   link = plain(link)
-  id = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+  id = linkID(link)
   return id, link
 end
 
@@ -2299,7 +2250,7 @@ local function logSale(entry)
   if not DB then return end
   if type(DB.sellLog) ~= "table" then DB.sellLog = {} end
   entry.at = time()
-  entry.gt = GetTime and math.floor(GetTime() * 1000) or nil
+  entry.gt = math.floor(gameTime() * 1000)
   table.insert(DB.sellLog, entry)
   while #DB.sellLog > 60 do table.remove(DB.sellLog, 1) end
 end
@@ -2310,7 +2261,7 @@ local function buybackList()
   local sigs, ids, links, counts, prices = {}, {}, {}, {}, {}
   for i = 1, n do
     local link = plain(try(GetBuybackItemLink, i))
-    local id = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+    local id = linkID(link)
     if not id and C_MerchantFrame then id = plain(try(C_MerchantFrame.GetBuybackItemID, i)) end
     local _, _, price, count = try(GetBuybackItemInfo, i)
     ids[i] = type(id) == "number" and id or 0
@@ -2399,7 +2350,7 @@ local function noteBuy(index, quantity)
       local _, value, link = try(GetMerchantItemCostItem, index, k)
       value, link = plain(value), plain(link)
       if type(value) == "number" and type(link) == "string" then
-        local currency, item = tonumber(link:match("currency:(%d+)")), tonumber(link:match("item:(%d+)"))
+        local currency, item = tonumber(link:match("currency:(%d+)")), linkID(link)
         costs = costs or {}
         costs[#costs + 1] = { currency = currency, item = item, count = math.floor(value * count / stack + 0.5) }
       end
@@ -2707,7 +2658,7 @@ local function probe(noPad)
     return
   end
   out("probe " .. token .. ": first lines written, the padded one follows in 10 seconds.")
-  C_Timer.After(10, function()
+  later(10, function()
     pcall(C_Log.LogMessage, probeLine(token, "padded"))
     for _ = 1, PAD_LINES do pcall(C_Log.LogMessage, PAD_LINE) end
     out("probe " .. token .. ": padded line written, with " .. PAD_LINES .. " lines of padding. "
@@ -2823,8 +2774,6 @@ local function noteWritCustomer()
   DB.writCustomers[questID] = entry
 end
 
-local handlers = {}
-
 function handlers.ADDON_LOADED(name)
   if name ~= ADDON then return end
   if type(BagBoardDB) ~= "table" then BagBoardDB = {} end
@@ -2877,7 +2826,7 @@ function handlers.PLAYER_LOGIN()
   pcall(hookTooltips)
   if hooksecurefunc then pcall(hookAuctionator) end
   if hooksecurefunc then pcall(hookMerchant) end
-  if hooksecurefunc then pcall(hookAuctionHouse) end
+  if hooksecurefunc then pcall(auctionHouse.hook) end
   if hooksecurefunc and HandleModifiedItemClick then
     pcall(hooksecurefunc, "HandleModifiedItemClick", function(link) pcall(onModifiedItemClick, link) end)
   end
@@ -2897,7 +2846,7 @@ end
 
 function handlers.PLAYER_ENTERING_WORLD() pcall(noteZone); pcall(travel.resumeFlight); pcall(travel.deadAtLogin) end
 function handlers.PLAYER_CONTROL_GAINED() pcall(travel.onControlGained) end
-function handlers.HEARTHSTONE_BOUND() C_Timer.After(0.5, function() pcall(travel.noteBind) end) end
+function handlers.HEARTHSTONE_BOUND() later(0.5, travel.noteBind) end
 function handlers.PLAYER_DEAD() pcall(travel.noteDeath) end
 function handlers.PLAYER_ALIVE() pcall(travel.noteAlive, false) end
 function handlers.PLAYER_UNGHOST() pcall(travel.noteAlive, true) end
@@ -2959,17 +2908,8 @@ end
 -- (at login, or the first that gives anything) is only the baseline.
 ---------------------------------------------------------------------------
 
--- Runs fn after the handler an event already has (the scan triggers keep theirs).
-local function alsoOn(event, fn)
-  local before = handlers[event]
-  handlers[event] = function(...)
-    if before then before(...) end
-    pcall(fn, ...)
-  end
-end
-
--- In a function of its own: a function may have at most 200 locals.
-local function questEvents()
+-- A module (see "Modules" above travel).
+local progress = (function()
 local function itemCounts(kind, count)
   local list = {}
   for i = 1, (plain(try(count)) or 0) do
@@ -2977,7 +2917,7 @@ local function itemCounts(kind, count)
     id, n = plain(id), plain(n)
     if type(id) ~= "number" or id == 0 then
       local link = plain(try(GetQuestItemLink, kind, i))
-      id = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+      id = linkID(link)
     end
     if type(id) == "number" and id > 0 then list[i] = { id = id, n = type(n) == "number" and n or 1 } end
   end
@@ -3200,19 +3140,18 @@ alsoOn("CURRENCY_DISPLAY_UPDATE", noteCurrencies)
 if hooksecurefunc and GetQuestReward then
   pcall(hooksecurefunc, "GetQuestReward", function(choice) pcall(takeReward, choice) end)
 end
-end
-questEvents()
+  return {}
+end)()
 
--- In a function of its own: a function may have at most 200 locals.
-local function craftAndMailEvents()
 ---------------------------------------------------------------------------
--- Crafting and mail: the events craft, mailsent and mailtaken (docs/stream.md, "Records")
+-- Crafting: the event craft (docs/stream.md, "Records")
 ---------------------------------------------------------------------------
 
--- A craft is a player's cast of a recipe spell (UNIT_SPELLCAST_SUCCEEDED) with what the client says it made
+-- A module (see "Modules" above travel). A craft is a player's cast of a recipe spell (UNIT_SPELLCAST_SUCCEEDED) with what the client says it made
 -- (TRADE_SKILL_ITEM_CRAFTED_RESULT, which can come before or after the cast, or not at all). The two wait
 -- CRAFT_PAIR seconds for each other; a cast without a result counts the recipe's own product, a result without a
 -- cast is a craft of an unknown recipe.
+local crafting = (function()
 local CRAFT_PAIR = 2
 local craftCasts, craftResults = {}, {}       -- casts waiting for their result, results waiting for their cast
 
@@ -3258,7 +3197,7 @@ local function onCastSucceeded(unit, _, spellID)
   local c = { recipe = spellID, at = time(), result = table.remove(craftResults, 1) }
   if c.result then recordCraft(c); return end
   craftCasts[#craftCasts + 1] = c
-  C_Timer.After(CRAFT_PAIR, function() if dropWaiting(craftCasts, c) then pcall(recordCraft, c) end end)
+  later(CRAFT_PAIR, function() if dropWaiting(craftCasts, c) then recordCraft(c) end end)
 end
 
 local function onCraftResult(data)
@@ -3271,14 +3210,27 @@ local function onCraftResult(data)
   if c then c.result = r; recordCraft(c); return end
   craftResults[#craftResults + 1] = r
   local at = time()
-  C_Timer.After(CRAFT_PAIR, function()
-    if dropWaiting(craftResults, r) then pcall(recordCraft, { at = at, result = r }) end
+  later(CRAFT_PAIR, function()
+    if dropWaiting(craftResults, r) then recordCraft({ at = at, result = r }) end
   end)
 end
 
--- Mail. A receiver or sender is named only when it is one of the player's own characters (one this account's
--- BagBoardDB.chars knows, on this realm unless the name says another): its character key. Anyone else is left out
--- (mailsent) or "other" (mailtaken); their names are never stored.
+alsoOn("UNIT_SPELLCAST_SUCCEEDED", onCastSucceeded)
+alsoOn("TRADE_SKILL_ITEM_CRAFTED_RESULT", onCraftResult)
+  return {}
+end)()
+
+
+---------------------------------------------------------------------------
+-- Mail: the events mailsent and mailtaken, and the auction house's mail as it is taken (ahsold, ahexpired, ahwon)
+-- (docs/stream.md, "Records")
+---------------------------------------------------------------------------
+
+-- A module (see "Modules" above travel). A receiver or sender is named only when it is one of the player's own
+-- characters (one this account's BagBoardDB.chars knows, on this realm unless the name says another): its character
+-- key. Anyone else is left out (mailsent) or "other" (mailtaken); their names are never stored, nor the auction
+-- house invoices' other player.
+local mail = (function()
 local function realmWord(s) return (tostring(s or ""):gsub("[%s%-']", ""):lower()) end
 local function ownCharacter(name)
   name = plain(name)
@@ -3293,12 +3245,12 @@ local function ownCharacter(name)
   return nil
 end
 
-local function positive(v) v = plain(v); return type(v) == "number" and v > 0 and v or nil end
+-- How many attachment slots a mail has: the client's ATTACHMENTS_MAX_SEND or ATTACHMENTS_MAX_RECEIVE, read when used.
 local function maxAttachments(name, default) return tonumber(rawget(_G, name)) or default end
 
 -- Sending: SendMail's post-hook reads what the mail carries (still in the send slots then); MAIL_SEND_SUCCESS
 -- records it, MAIL_FAILED drops it. postage is what the client charges for sending (GetSendMailPrice).
-local mailSending
+local sending
 local function onSendMail(recipient)
   local items = {}
   for a = 1, maxAttachments("ATTACHMENTS_MAX_SEND", 12) do
@@ -3306,52 +3258,121 @@ local function onSendMail(recipient)
     itemID = positive(itemID)
     if itemID then items[#items + 1] = { item = itemID, count = positive(count) or 1 } end
   end
-  mailSending = { to = ownCharacter(recipient), items = #items > 0 and items or nil, money = positive(try(GetSendMailMoney)),
+  sending = { to = ownCharacter(recipient), items = #items > 0 and items or nil, money = positive(try(GetSendMailMoney)),
     cod = positive(try(GetSendMailCOD)), postage = positive(try(GetSendMailPrice)), at = time() }
 end
 local function onMailSent()
-  local m = mailSending
-  mailSending = nil
-  if m then recordEvent("mailsent", m) end
+  local sent = sending
+  sending = nil
+  if sent then recordEvent("mailsent", sent) end
 end
 
--- Taking: the post-hooks of TakeInboxItem, TakeInboxMoney and AutoLootMailItem. Right after the call the mail
--- should still hold what was taken until the server answers (unchecked in the real client), so the hook reads the
--- mail itself, and where the client has emptied it already, the inbox as last seen (MAIL_SHOW, MAIL_INBOX_UPDATE),
--- whose pieces are marked taken so that none is counted twice. Mail from the auction house (an invoice, or one of the
--- client's auction subjects) is left to the auction events.
-local AUCTION_SUBJECTS = { "AUCTION_SOLD_MAIL_SUBJECT", "AUCTION_EXPIRED_MAIL_SUBJECT", "AUCTION_REMOVED_MAIL_SUBJECT",
-  "AUCTION_WON_MAIL_SUBJECT", "AUCTION_OUTBID_MAIL_SUBJECT" }
-local inboxSeen = {}
+-- One mail of the inbox as the client has it now, or nil: sender, subject, money, cod, days (left), count (the
+-- attachments, as the header gives it), items (by attachment slot: { item, count }), invoice (GetInboxInvoiceInfo:
+-- its type, item name, bid, deposit, cut and count; never its third value, the other player's name), auction (the
+-- auction house's mail: an invoice, or one of the client's auction subjects), result (the event it gives when taken:
+-- ahsold, ahexpired, ahwon; the invoice decides, else the subject) and named (the item's name in the subject).
+-- The client's subjects of the auction house's mail, with the event each gives (false: none, outbid or cancelled).
+local AUCTION_SUBJECTS = { AUCTION_SOLD_MAIL_SUBJECT = "ahsold", AUCTION_EXPIRED_MAIL_SUBJECT = "ahexpired",
+  AUCTION_WON_MAIL_SUBJECT = "ahwon", AUCTION_REMOVED_MAIL_SUBJECT = false, AUCTION_OUTBID_MAIL_SUBJECT = false }
+local INVOICE_RESULTS = { seller = "ahsold", buyer = "ahwon" }
 local function readMail(i)
-  local _, _, sender, subject, money, cod = try(GetInboxHeaderInfo, i)
+  local _, _, sender, subject, money, cod, days, count = try(GetInboxHeaderInfo, i)
   sender, subject = plain(sender), plain(subject)
   if sender == nil and subject == nil then return nil end
-  local m = { sender = sender, subject = subject, money = positive(money), cod = positive(cod), items = {} }
-  m.auction = try(GetInboxInvoiceInfo, i) ~= nil
-  for _, name in ipairs(AUCTION_SUBJECTS) do
-    local pattern = formatPattern(rawget(_G, name))
-    if pattern and type(subject) == "string" and subject:find(pattern) then m.auction = true end
-  end
+  local found = { sender = sender, subject = subject, money = positive(money), cod = positive(cod), days = plain(days),
+    count = plain(count), items = {} }
   for a = 1, maxAttachments("ATTACHMENTS_MAX_RECEIVE", 16) do
-    local _, itemID, _, count = try(GetInboxItem, i, a)
+    local _, itemID, _, n = try(GetInboxItem, i, a)
     itemID = positive(itemID)
-    if itemID then m.items[a] = { item = itemID, count = positive(count) or 1 } end
+    if itemID then found.items[a] = { item = itemID, count = positive(n) or 1 } end
   end
-  return m
+  local invoiceType, itemName, _, bid, _, deposit, cut, _, _, _, sold = try(GetInboxInvoiceInfo, i)
+  invoiceType = plain(invoiceType)
+  if invoiceType ~= nil then
+    found.auction, found.result = true, INVOICE_RESULTS[invoiceType]
+    found.invoice = { type = invoiceType, name = plain(itemName), bid = positive(bid), deposit = positive(deposit),
+      cut = positive(cut), count = plain(sold) }
+  end
+  for global, kind in pairs(type(subject) == "string" and AUCTION_SUBJECTS or {}) do
+    local pattern = formatPattern(rawget(_G, global))
+    local name = pattern and subject:match(pattern)
+    if name then
+      found.auction = true
+      if kind and (not found.result or found.result == kind) then found.result, found.named = kind, name end
+    end
+  end
+  return found
 end
+
+-- The auction house's mail taken (what: "money" for TakeInboxMoney, "item" for TakeInboxItem, "all" for
+-- AutoLootMailItem), read while the mail still holds what was taken: a sale (ahsold: the money received, and from
+-- the invoice the price, deposit and cut) by its money, an expired auction (ahexpired: the items back) or a won one
+-- (ahwon: the items, the price) by its items. A sale whose money is still pending (seller_temp_invoice) is recorded
+-- when its money comes. The same mail taken again within MAIL_SAME seconds (clicked twice before the server
+-- answered) is not recorded again.
+local MAIL_SAME = 10
+local mailsTaken = {}            -- { sig, days, t }
+local function itemByName(name)
+  if type(name) ~= "string" or name == "" then return nil end
+  return linkID(select(2, try(C_Item and C_Item.GetItemInfo or GetItemInfo, name)))
+end
+local function auctionResult(taken, what)
+  local kind, invoice = taken.result, taken.invoice or {}
+  if not kind or type(taken.subject) ~= "string" or invoice.type == "seller_temp_invoice" then return end
+  if (kind == "ahsold") ~= (what ~= "item") and what ~= "all" then return end
+  if kind == "ahsold" and not taken.money then return end
+  local now = gameTime()
+  local sig = table.concat({ taken.subject, tostring(taken.money), tostring(taken.count) }, "|")
+  for i = #mailsTaken, 1, -1 do
+    local before = mailsTaken[i]
+    if now - before.t > MAIL_SAME then
+      table.remove(mailsTaken, i)
+    elseif before.sig == sig and (type(taken.days) ~= "number" or type(before.days) ~= "number"
+                                  or math.abs(before.days - taken.days) < 0.001) then
+      return
+    end
+  end
+  mailsTaken[#mailsTaken + 1] = { sig = sig, days = taken.days, t = now }
+  local fields = {}
+  if kind == "ahsold" then
+    fields.item = itemByName(invoice.name) or itemByName(taken.named)
+    fields.name = not fields.item and (invoice.name or taken.named) or nil
+    fields.count = type(invoice.count) == "number" and invoice.count or nil
+    fields.money, fields.price, fields.deposit, fields.cut = taken.money, invoice.bid, invoice.deposit, invoice.cut
+  else
+    local n = 0
+    for a = 1, maxAttachments("ATTACHMENTS_MAX_RECEIVE", 16) do
+      local x = taken.items[a]
+      if x then
+        fields.item = fields.item or x.item
+        if x.item == fields.item then n = n + x.count end
+      end
+    end
+    fields.count = n > 0 and n or nil
+    if not fields.item then
+      fields.item = itemByName(taken.named)
+      fields.name = not fields.item and taken.named or nil
+    end
+    fields.money = taken.money
+    if kind == "ahwon" then fields.price = invoice.bid end
+  end
+  recordEvent(kind, fields)
+end
+
+-- Any other mail taken: mailtaken. Right after the call the mail should still hold what was taken until the server
+-- answers (unchecked in the real client), so the live mail is read; where the client has emptied it already, the
+-- inbox as last seen (MAIL_SHOW, MAIL_INBOX_UPDATE), whose pieces are marked taken so that none is counted twice.
+-- attachment: the slot taken, nil for all of them, false for none; withMoney: the money too.
+local inboxSeen = {}
 local function readInbox()
   inboxSeen = {}
-  local n = tonumber(plain(try(GetInboxNumItems))) or 0
-  for i = 1, n do inboxSeen[i] = readMail(i) end
+  for i = 1, tonumber(plain(try(GetInboxNumItems))) or 0 do inboxSeen[i] = readMail(i) end
 end
-local function onMailTaken(i, attachment, withMoney)
-  i = plain(i)
-  if type(i) ~= "number" then return end
-  local live, seen = readMail(i), inboxSeen[i]
+local function mailTaken(live, seen, attachment, withMoney)
   if live and seen and (live.sender ~= seen.sender or live.subject ~= seen.subject) then live = nil end
-  local m = seen or live
-  if not m or m.auction then return end
+  local taken = seen or live
+  if not taken or taken.auction then return end
   local items, money, cod = {}, nil, nil
   local first, last = attachment or 1, attachment or maxAttachments("ATTACHMENTS_MAX_RECEIVE", 16)
   if attachment ~= false then
@@ -3370,46 +3391,50 @@ local function onMailTaken(i, attachment, withMoney)
     if seen then seen.cod = nil end
   end
   if #items == 0 and not money then return end
-  recordEvent("mailtaken", { from = ownCharacter(m.sender) or "other", items = #items > 0 and items or nil,
+  recordEvent("mailtaken", { from = ownCharacter(taken.sender) or "other", items = #items > 0 and items or nil,
     money = money, cod = cod })
 end
 
-local function hookMail()
-  if not hooksecurefunc then return end
+-- The one post-hook of each take function: the mail as it is in the hook, the auction house's giving its result,
+-- any other mailtaken (an auction house mail gives no mailtaken).
+local function onTake(i, attachment, withMoney, what)
+  i = plain(i)
+  if type(i) ~= "number" then return end
+  local live = readMail(i)
+  if live and live.auction then auctionResult(live, what) end
+  mailTaken(live, inboxSeen[i], attachment, withMoney)
+end
+
+if hooksecurefunc then
   local hooks = {
-    SendMail = function(recipient) pcall(onSendMail, recipient) end,
-    TakeInboxItem = function(i, a) pcall(onMailTaken, i, plain(a) or 1, false) end,
-    TakeInboxMoney = function(i) pcall(onMailTaken, i, false, true) end,
-    AutoLootMailItem = function(i) pcall(onMailTaken, i, nil, true) end,
+    SendMail = function(recipient) onSendMail(recipient) end,
+    TakeInboxItem = function(i, a) onTake(i, plain(a) or 1, false, "item") end,
+    TakeInboxMoney = function(i) onTake(i, false, true, "money") end,
+    AutoLootMailItem = function(i) onTake(i, nil, true, "all") end,
   }
   for name, fn in pairs(hooks) do
-    if type(rawget(_G, name)) == "function" then pcall(hooksecurefunc, name, fn) end
+    if type(rawget(_G, name)) == "function" then pcall(hooksecurefunc, name, function(...) pcall(fn, ...) end) end
   end
 end
-pcall(hookMail)
+alsoOn("MAIL_SEND_SUCCESS", onMailSent)
+alsoOn("MAIL_FAILED", function() sending = nil end)
+alsoOn("MAIL_SHOW", readInbox)
+alsoOn("MAIL_INBOX_UPDATE", readInbox)
+-- The mailbox closed: MAIL_CLOSED does not fire on Forever, the interaction frame's hide (MailInfo, 17) does.
+local function closed() inboxSeen = {} end
+alsoOn("MAIL_CLOSED", closed)
+alsoOn("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(kind) if plain(kind) == 17 then closed() end end)
+  return {}
+end)()
 
--- Added to whatever else listens to the same game events, never replacing it.
-  alsoOn("UNIT_SPELLCAST_SUCCEEDED", onCastSucceeded)
-  alsoOn("TRADE_SKILL_ITEM_CRAFTED_RESULT", onCraftResult)
-  alsoOn("MAIL_SEND_SUCCESS", onMailSent)
-  alsoOn("MAIL_FAILED", function() mailSending = nil end)
-  alsoOn("MAIL_SHOW", readInbox)
-  alsoOn("MAIL_INBOX_UPDATE", readInbox)
-  -- The mailbox closed: MAIL_CLOSED does not fire on Forever, the interaction frame's hide (MailInfo, 17) does.
-  local function closed() inboxSeen = {} end
-  alsoOn("MAIL_CLOSED", closed)
-  alsoOn("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(kind) if plain(kind) == 17 then closed() end end)
-end
-craftAndMailEvents()
-
--- In a function of its own: the main chunk is near Lua 5.1's limit of 200 locals.
-local function moneyEvents()
 ---------------------------------------------------------------------------
 -- Money with a cause: the event money (docs/stream.md, "Gold"). Every change of the gold that no other event
 -- accounts for is a money event with the change, the gold after and the window that was open, so that the events
 -- of a session add up exactly to its change in gold.
 ---------------------------------------------------------------------------
 
+-- A module (see "Modules" above travel).
+local money = (function()
 -- The changes of gold (PLAYER_MONEY) and the money the events say moved are added up against each other, per window
 -- they happened in; once neither has changed for MONEY_WAIT seconds (and no loot window or flight that will record
 -- its money is still open), what is left over in a window is a money event. The events and the change of gold come
@@ -3421,25 +3446,25 @@ local WINDOW_GRACE = 2           -- a window still counts this long after it clo
 
 -- The gold an event moved, in copper (+ received, - paid), from its own fields (docs/stream.md, "Gold"); the
 -- types not listed move none.
-local function n(v) v = plain(v); return type(v) == "number" and v or 0 end
+local function copper(v) v = plain(v); return type(v) == "number" and v or 0 end
 local GOLD = {
-  sell = function(f) return n(f.money) end,
-  buy = function(f) return -n(f.price) end,
-  buyback = function(f) return -n(f.price) end,
-  repair = function(f) return f.guild and 0 or -n(f.cost) end,
-  flight = function(f) return -n(f.cost) end,
-  post = function(f) return -n(f.deposit) end,
-  cancel = function(f) return -n(f.cost) end,
-  ahbuy = function(f) return -n(f.price) end,
-  ahsold = function(f) return n(f.money) end,
-  ahwon = function(f) return n(f.money) end,
-  turnin = function(f) return n(f.money) end,
-  mailsent = function(f) return -n(f.money) - n(f.postage) end,
-  mailtaken = function(f) return n(f.money) - n(f.cod) end,
+  sell = function(f) return copper(f.money) end,
+  buy = function(f) return -copper(f.price) end,
+  buyback = function(f) return -copper(f.price) end,
+  repair = function(f) return f.guild and 0 or -copper(f.cost) end,
+  flight = function(f) return -copper(f.cost) end,
+  post = function(f) return -copper(f.deposit) end,
+  cancel = function(f) return -copper(f.cost) end,
+  ahbuy = function(f) return -copper(f.price) end,
+  ahsold = function(f) return copper(f.money) end,
+  ahwon = function(f) return copper(f.money) end,
+  turnin = function(f) return copper(f.money) end,
+  mailsent = function(f) return -copper(f.money) - copper(f.postage) end,
+  mailtaken = function(f) return copper(f.money) - copper(f.cod) end,
   loot = function(f)
     local sum = 0
     for _, s in ipairs(type(f.slots) == "table" and f.slots or {}) do
-      if type(s) == "table" then sum = sum + n(s.money) end
+      if type(s) == "table" then sum = sum + copper(s.money) end
     end
     return sum
   end,
@@ -3457,12 +3482,12 @@ local OPENS = { TRADE_SHOW = "trade", MERCHANT_SHOW = "merchant", TAXIMAP_OPENED
 local CLOSES = { TRADE_CLOSED = "trade", MERCHANT_CLOSED = "merchant", TAXIMAP_CLOSED = "flightmaster",
   TRAINER_CLOSED = "trainer", BANKFRAME_CLOSED = "bank", GUILDBANKFRAME_CLOSED = "bank", MAIL_CLOSED = "mailbox",
   AUCTION_HOUSE_CLOSED = "auctionhouse" }
-local windows = {}               -- name -> { open, t (GetTime of opening or closing) }
-local function opened(name) if name then windows[name] = { open = true, t = GetTime() } end end
-local function closed(name) if name and windows[name] then windows[name] = { open = false, t = GetTime() } end end
+local windows = {}               -- name -> { open, t (gameTime() of opening or closing) }
+local function opened(name) if name then windows[name] = { open = true, t = gameTime() } end end
+local function closed(name) if name and windows[name] then windows[name] = { open = false, t = gameTime() } end end
 local function windowNow()
   local open, recent
-  local now = GetTime()
+  local now = gameTime()
   for name, w in pairs(windows) do
     if w.open and (not open or w.t > windows[open].t) then open = name end
     if not w.open and now - w.t <= WINDOW_GRACE and (not recent or w.t > windows[recent].t) then recent = name end
@@ -3473,34 +3498,35 @@ end
 -- last: the gold last seen; windows' sums: per window, the changes of gold less the events' money since the last
 -- look ({ diff, at, gold and place: the time, the gold after and where the character was at its last change }); due:
 -- when to look; waiting: a look is scheduled.
-local m = { sums = {} }
+local tally = { sums = {} }
 local function sumFor(window)
   window = window or "unknown"
-  m.sums[window] = m.sums[window] or { diff = 0 }
-  return m.sums[window]
+  tally.sums[window] = tally.sums[window] or { diff = 0 }
+  return tally.sums[window]
 end
 local look
 local function lookIn(seconds)
-  if m.waiting then return end
-  m.waiting = true
-  C_Timer.After(seconds, function() m.waiting = false; pcall(look) end)
+  if tally.waiting then return end
+  tally.waiting = true
+  if not later(seconds, function() tally.waiting = false; look() end) then tally.waiting = false end
 end
 local function arm()
-  m.due = GetTime() + MONEY_WAIT
+  tally.due = gameTime() + MONEY_WAIT
   lookIn(MONEY_WAIT)
 end
-look = function(now)
+-- Records what is left in each window, once nothing has changed for MONEY_WAIT seconds; with force at once.
+look = function(force)
   local left = {}
-  for window, sum in pairs(m.sums) do
+  for window, sum in pairs(tally.sums) do
     if sum.diff ~= 0 then left[#left + 1] = { window = window, sum = sum } end
   end
-  if #left == 0 then m.sums = {}; return end
-  if not now then
-    local wait = (m.due or 0) - GetTime()
+  if #left == 0 then tally.sums = {}; return end
+  if not force then
+    local wait = (tally.due or 0) - gameTime()
     if lootOpen or travel.pending() then wait = math.max(wait, 1) end
     if wait > 0 then lookIn(wait); return end
   end
-  m.sums = {}
+  tally.sums = {}
   for i = 1, #left do
     for j = i + 1, #left do
       if not left[i].gone and not left[j].gone and left[i].sum.diff + left[j].sum.diff == 0 then
@@ -3513,7 +3539,7 @@ look = function(now)
     -- The gold after is the one seen after that change: at logout the client may already answer 0.
     if not x.gone then
       local p = x.sum.place or {}
-      recordEvent("money", { change = x.sum.diff, gold = x.sum.gold or m.last, window = x.window, at = x.sum.at,
+      recordEvent("money", { change = x.sum.diff, gold = x.sum.gold or tally.last, window = x.window, at = x.sum.at,
         map = p[1], x = p[2], y = p[3] })
     end
   end
@@ -3522,9 +3548,9 @@ end
 local function onMoney()
   local gold = plain(try(GetMoney))
   if type(gold) ~= "number" then return end
-  if m.last == nil then m.last = gold; return end
-  local change = gold - m.last
-  m.last = gold
+  if tally.last == nil then tally.last = gold; return end
+  local change = gold - tally.last
+  tally.last = gold
   if change == 0 then return end
   local sum = sumFor(windowNow())
   sum.diff, sum.at, sum.gold = sum.diff + change, time(), gold
@@ -3542,22 +3568,23 @@ stream.beforeEnd = function() look(true) end     -- logout and /reload: what is 
 
 alsoOn("PLAYER_LOGIN", function()
   local gold = plain(try(GetMoney))
-  m.last, m.sums = type(gold) == "number" and gold or nil, {}
+  tally.last, tally.sums = type(gold) == "number" and gold or nil, {}
 end)
 alsoOn("PLAYER_MONEY", onMoney)
 for event, name in pairs(OPENS) do alsoOn(event, function() opened(name) end) end
 for event, name in pairs(CLOSES) do alsoOn(event, function() closed(name) end) end
 alsoOn("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", function(kind) opened(INTERACTION[plain(kind)]) end)
 alsoOn("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(kind) closed(INTERACTION[plain(kind)]) end)
-end
-moneyEvents()
+  return {}
+end)()
 
 frame:SetScript("OnEvent", function(_, event, ...)
   local h = handlers[event]
   if h then h(...) end
+  for _, fn in ipairs(listeners[event] or {}) do pcall(fn, ...) end
 end)
 
-for event in pairs(handlers) do
-  -- Registering an event this client does not know raises an error, so guard each one.
-  pcall(frame.RegisterEvent, frame, event)
+-- Registering an event this client does not know raises an error, so guard each one.
+for _, events in ipairs({ handlers, listeners }) do
+  for event in pairs(events) do pcall(frame.RegisterEvent, frame, event) end
 end

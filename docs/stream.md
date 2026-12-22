@@ -264,7 +264,7 @@ money each event moved, in copper (+ received, - paid; fields missing count 0):
 | `mailtaken` | + `money` - `cod` |
 | `money` | + `change` |
 
-The addon adds up, per window, the changes of gold and the money of the events (`moneyEvents()`); what is left in
+The addon adds up, per window, the changes of gold and the money of the events (the addon's `money` module); what is left in
 a window when it looks is a `money` event. A change in one window and an event of the same money in another cancel
 out. Whatever the events got wrong (a purchase the server refused, a price that was not what the merchant took), the
 `money` event makes up the difference, so the sum holds. What has no event of its own comes as `money`: a trainer's
