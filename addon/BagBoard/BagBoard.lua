@@ -2445,6 +2445,8 @@ local function alsoOn(event, fn)
   end
 end
 
+-- In a function of its own: a function may have at most 200 locals.
+local function questEvents()
 local function itemCounts(kind, count)
   local list = {}
   for i = 1, (plain(try(count)) or 0) do
@@ -2675,6 +2677,207 @@ alsoOn("CURRENCY_DISPLAY_UPDATE", noteCurrencies)
 if hooksecurefunc and GetQuestReward then
   pcall(hooksecurefunc, "GetQuestReward", function(choice) pcall(takeReward, choice) end)
 end
+end
+questEvents()
+
+-- In a function of its own: a function may have at most 200 locals.
+local function craftAndMailEvents()
+---------------------------------------------------------------------------
+-- Crafting and mail: the events craft, mailsent and mailtaken (docs/stream.md, "Records")
+---------------------------------------------------------------------------
+
+-- A craft is a player's cast of a recipe spell (UNIT_SPELLCAST_SUCCEEDED) with what the client says it made
+-- (TRADE_SKILL_ITEM_CRAFTED_RESULT, which can come before or after the cast, or not at all). The two wait
+-- CRAFT_PAIR seconds for each other; a cast without a result counts the recipe's own product, a result without a
+-- cast is a craft of an unknown recipe.
+local CRAFT_PAIR = 2
+local craftCasts, craftResults = {}, {}       -- casts waiting for their result, results waiting for their cast
+
+local function isRecipe(spellID)
+  local info = try(C_TradeSkillUI and C_TradeSkillUI.GetRecipeInfo, spellID)
+  if type(info) == "table" then return true end
+  for _, prof in pairs(C and type(C.recipes) == "table" and C.recipes or {}) do
+    for _, r in ipairs(type(prof) == "table" and type(prof.list) == "table" and prof.list or {}) do
+      if type(r) == "table" and r.id == spellID then return true end
+    end
+  end
+  return false
+end
+
+-- The recipe's product and, where one go always makes the same number, that number.
+local function recipeOutput(spellID)
+  local s = try(C_TradeSkillUI and C_TradeSkillUI.GetRecipeSchematic, spellID, false)
+  if type(s) ~= "table" then return nil end
+  local item, low, high = plain(s.outputItemID), plain(s.quantityMin), plain(s.quantityMax)
+  if type(item) ~= "number" or item <= 0 then return nil end
+  return item, type(low) == "number" and low == high and low > 0 and low or 1
+end
+
+local function recordCraft(c)
+  local fields = { recipe = c.recipe, at = c.at }
+  if c.result then
+    fields.item, fields.count, fields.enchant = c.result.item, c.result.count, c.result.enchant
+  end
+  if c.recipe and not fields.item and not fields.enchant then fields.item, fields.count = recipeOutput(c.recipe) end
+  if fields.item and not fields.count then fields.count = 1 end
+  recordEvent("craft", fields)
+end
+
+local function dropWaiting(list, entry)
+  for i, x in ipairs(list) do if x == entry then table.remove(list, i); return true end end
+  return false
+end
+
+local function onCastSucceeded(unit, _, spellID)
+  if unit ~= "player" then return end
+  spellID = plain(spellID)
+  if type(spellID) ~= "number" or not isRecipe(spellID) then return end
+  local c = { recipe = spellID, at = time(), result = table.remove(craftResults, 1) }
+  if c.result then recordCraft(c); return end
+  craftCasts[#craftCasts + 1] = c
+  C_Timer.After(CRAFT_PAIR, function() if dropWaiting(craftCasts, c) then pcall(recordCraft, c) end end)
+end
+
+local function onCraftResult(data)
+  if type(data) ~= "table" then return end
+  local item, count = plain(data.itemID), plain(data.quantity)
+  local r = { item = type(item) == "number" and item > 0 and item or nil,
+              count = type(count) == "number" and count > 0 and count or nil,
+              enchant = plain(data.isEnchant) == true or nil }
+  local c = table.remove(craftCasts, 1)
+  if c then c.result = r; recordCraft(c); return end
+  craftResults[#craftResults + 1] = r
+  local at = time()
+  C_Timer.After(CRAFT_PAIR, function()
+    if dropWaiting(craftResults, r) then pcall(recordCraft, { at = at, result = r }) end
+  end)
+end
+
+-- Mail. A receiver or sender is named only when it is one of the player's own characters (one this account's
+-- BagBoardDB.chars knows, on this realm unless the name says another): its character key. Anyone else is left out
+-- (mailsent) or "other" (mailtaken); their names are never stored.
+local function realmWord(s) return (tostring(s or ""):gsub("[%s%-']", ""):lower()) end
+local function ownCharacter(name)
+  name = plain(name)
+  if type(name) ~= "string" or name == "" then return nil end
+  local who, realm = name:match("^([^%-]+)%-(.+)$")
+  who, realm = (who or name):lower(), realmWord(realm or (C and C.realm))
+  for key, ch in pairs(DB and type(DB.chars) == "table" and DB.chars or {}) do
+    if type(ch) == "table" and type(ch.name) == "string" and ch.name:lower() == who and realmWord(ch.realm) == realm then
+      return key
+    end
+  end
+  return nil
+end
+
+local function positive(v) v = plain(v); return type(v) == "number" and v > 0 and v or nil end
+local function maxAttachments(name, default) return tonumber(rawget(_G, name)) or default end
+
+-- Sending: SendMail's post-hook reads what the mail carries (still in the send slots then); MAIL_SEND_SUCCESS
+-- records it, MAIL_FAILED drops it. postage is what the client charges for sending (GetSendMailPrice).
+local mailSending
+local function onSendMail(recipient)
+  local items = {}
+  for a = 1, maxAttachments("ATTACHMENTS_MAX_SEND", 12) do
+    local _, itemID, _, count = try(GetSendMailItem, a)
+    itemID = positive(itemID)
+    if itemID then items[#items + 1] = { item = itemID, count = positive(count) or 1 } end
+  end
+  mailSending = { to = ownCharacter(recipient), items = #items > 0 and items or nil, money = positive(try(GetSendMailMoney)),
+    cod = positive(try(GetSendMailCOD)), postage = positive(try(GetSendMailPrice)), at = time() }
+end
+local function onMailSent()
+  local m = mailSending
+  mailSending = nil
+  if m then recordEvent("mailsent", m) end
+end
+
+-- Taking: the post-hooks of TakeInboxItem, TakeInboxMoney and AutoLootMailItem. Right after the call the mail
+-- should still hold what was taken until the server answers (unchecked in the real client), so the hook reads the
+-- mail itself, and where the client has emptied it already, the inbox as last seen (MAIL_SHOW, MAIL_INBOX_UPDATE),
+-- whose pieces are marked taken so that none is counted twice. Mail from the auction house (an invoice, or one of the
+-- client's auction subjects) is left to the auction events.
+local AUCTION_SUBJECTS = { "AUCTION_SOLD_MAIL_SUBJECT", "AUCTION_EXPIRED_MAIL_SUBJECT", "AUCTION_REMOVED_MAIL_SUBJECT",
+  "AUCTION_WON_MAIL_SUBJECT", "AUCTION_OUTBID_MAIL_SUBJECT" }
+local inboxSeen = {}
+local function readMail(i)
+  local _, _, sender, subject, money, cod = try(GetInboxHeaderInfo, i)
+  sender, subject = plain(sender), plain(subject)
+  if sender == nil and subject == nil then return nil end
+  local m = { sender = sender, subject = subject, money = positive(money), cod = positive(cod), items = {} }
+  m.auction = try(GetInboxInvoiceInfo, i) ~= nil
+  for _, name in ipairs(AUCTION_SUBJECTS) do
+    local pattern = formatPattern(rawget(_G, name))
+    if pattern and type(subject) == "string" and subject:find(pattern) then m.auction = true end
+  end
+  for a = 1, maxAttachments("ATTACHMENTS_MAX_RECEIVE", 16) do
+    local _, itemID, _, count = try(GetInboxItem, i, a)
+    itemID = positive(itemID)
+    if itemID then m.items[a] = { item = itemID, count = positive(count) or 1 } end
+  end
+  return m
+end
+local function readInbox()
+  inboxSeen = {}
+  local n = tonumber(plain(try(GetInboxNumItems))) or 0
+  for i = 1, n do inboxSeen[i] = readMail(i) end
+end
+local function onMailTaken(i, attachment, withMoney)
+  i = plain(i)
+  if type(i) ~= "number" then return end
+  local live, seen = readMail(i), inboxSeen[i]
+  if live and seen and (live.sender ~= seen.sender or live.subject ~= seen.subject) then live = nil end
+  local m = seen or live
+  if not m or m.auction then return end
+  local items, money, cod = {}, nil, nil
+  local first, last = attachment or 1, attachment or maxAttachments("ATTACHMENTS_MAX_RECEIVE", 16)
+  if attachment ~= false then
+    for a = first, last do
+      local x = (live and live.items[a]) or (seen and seen.items[a])
+      if x then items[#items + 1] = { item = x.item, count = x.count } end
+      if seen then seen.items[a] = nil end
+    end
+  end
+  if withMoney then
+    money = (live and live.money) or (seen and seen.money)
+    if seen then seen.money = nil end
+  end
+  if #items > 0 then
+    cod = (live and live.cod) or (seen and seen.cod)
+    if seen then seen.cod = nil end
+  end
+  if #items == 0 and not money then return end
+  recordEvent("mailtaken", { from = ownCharacter(m.sender) or "other", items = #items > 0 and items or nil,
+    money = money, cod = cod })
+end
+
+local function hookMail()
+  if not hooksecurefunc then return end
+  local hooks = {
+    SendMail = function(recipient) pcall(onSendMail, recipient) end,
+    TakeInboxItem = function(i, a) pcall(onMailTaken, i, plain(a) or 1, false) end,
+    TakeInboxMoney = function(i) pcall(onMailTaken, i, false, true) end,
+    AutoLootMailItem = function(i) pcall(onMailTaken, i, nil, true) end,
+  }
+  for name, fn in pairs(hooks) do
+    if type(rawget(_G, name)) == "function" then pcall(hooksecurefunc, name, fn) end
+  end
+end
+pcall(hookMail)
+
+-- Added to whatever else listens to the same game events, never replacing it.
+  alsoOn("UNIT_SPELLCAST_SUCCEEDED", onCastSucceeded)
+  alsoOn("TRADE_SKILL_ITEM_CRAFTED_RESULT", onCraftResult)
+  alsoOn("MAIL_SEND_SUCCESS", onMailSent)
+  alsoOn("MAIL_FAILED", function() mailSending = nil end)
+  alsoOn("MAIL_SHOW", readInbox)
+  alsoOn("MAIL_INBOX_UPDATE", readInbox)
+  -- The mailbox closed: MAIL_CLOSED does not fire on Forever, the interaction frame's hide (MailInfo, 17) does.
+  local function closed() inboxSeen = {} end
+  alsoOn("MAIL_CLOSED", closed)
+  alsoOn("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", function(kind) if plain(kind) == 17 then closed() end end)
+end
+craftAndMailEvents()
 
 frame:SetScript("OnEvent", function(_, event, ...)
   local h = handlers[event]

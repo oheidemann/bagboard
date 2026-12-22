@@ -439,6 +439,190 @@ end
 function dump(name) local buf = { "\n" .. name .. " = " }; ser(_G[name], "", buf); buf[#buf+1] = "\n"; return table.concat(buf) end
 '''
 
+# Crafting and mail, run after WORLD: the profession window's Create button (casts that use up the materials and put
+# the product into the bags), the mailbox's inbox (INBOX, newest first, for any mail: from a character, an NPC or the
+# auction house with its invoice) and sending mail. Taking from the inbox and sending are answered by the "server" a
+# moment later (MAIL_DELAY), as in the client: right after the call the mail still holds what was taken.
+MAIL_AND_CRAFT = r'''
+for _, e in ipairs({ "UNIT_SPELLCAST_SUCCEEDED", "TRADE_SKILL_ITEM_CRAFTED_RESULT", "MAIL_SHOW", "MAIL_CLOSED",
+  "MAIL_INBOX_UPDATE", "MAIL_SUCCESS", "MAIL_FAILED", "MAIL_SEND_SUCCESS", "CLOSE_INBOX_ITEM",
+  "PLAYER_INTERACTION_MANAGER_FRAME_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" }) do KNOWN_EVENTS[e] = 1 end
+-- MONEY and GetMoney() are WORLD's; hooksecurefunc (CLIENT) post-hooks any global function (SendMail, TakeInboxItem, ...).
+local function changeMoney(delta) if delta ~= 0 then MONEY = MONEY + delta; fire("PLAYER_MONEY") end end
+
+local function link(id) local i = ITEMS[id]; return "|cffffffff|Hitem:" .. id .. "::::|h[" .. (i and i[1] or ("Item " .. id)) .. "]|h|r" end
+local function intoBags(id, count)
+  local limit = ITEMS[id] and ITEMS[id][7] or 20
+  for bag = 0, NUM_BAG_SLOTS do
+    for _, s in ipairs(BAGS[bag] or {}) do
+      if s and s[1] == id and s[2] < limit then
+        local n = math.min(count, limit - s[2]); s[2] = s[2] + n; count = count - n
+        if count == 0 then return end
+      end
+    end
+  end
+  for bag = 0, NUM_BAG_SLOTS do
+    local slots = BAGS[bag] or {}
+    for i = 1, #slots do
+      if not slots[i] then slots[i] = { id, math.min(count, limit) }; count = count - slots[i][2] end
+      if count <= 0 then return end
+    end
+  end
+end
+local function fromBags(id, count)
+  for bag = 0, NUM_BAG_SLOTS do
+    local slots = BAGS[bag] or {}
+    for i = 1, #slots do
+      local s = slots[i]
+      if s and s[1] == id and count > 0 then
+        local n = math.min(count, s[2]); s[2] = s[2] - n; count = count - n
+        if s[2] == 0 then slots[i] = false end
+      end
+    end
+  end
+end
+
+-- Crafting. CRAFTING.order: "cast first" (UNIT_SPELLCAST_SUCCEEDED, then TRADE_SKILL_ITEM_CRAFTED_RESULT), "result
+-- first", or "no result" (a client without the result event); made: how many one go makes (default 1).
+CRAFTING = { order = "cast first", castTime = 3, made = nil, casts = 0 }
+C_TradeSkillUI.CraftRecipe = function(id, count)
+  local r = RECIPES[id]
+  if not r then return end
+  for n = 1, count or 1 do
+    C_Timer.After(n * CRAFTING.castTime, function()
+      for _, x in ipairs(r.r) do fromBags(x[1], x[2]) end
+      local made = CRAFTING.made or 1
+      if not ITEMS[r.out] then ITEMS[r.out] = { r.name, 1, 20, 0, "Verbrauchbar", "Trank", 20, "", 10, 0, 1, 0, false } end
+      intoBags(r.out, made)
+      CRAFTING.casts = CRAFTING.casts + 1
+      local guid = "Cast-3-1-1-1-" .. id .. "-" .. CRAFTING.casts
+      local result = { itemID = r.out, quantity = made, hyperlink = link(r.out), itemGUID = "Item-1-0-" .. CRAFTING.casts,
+        craftingQuality = 0, isCrit = false, multicraft = 0, isEnchant = false }
+      if CRAFTING.order == "result first" then fire("TRADE_SKILL_ITEM_CRAFTED_RESULT", result) end
+      fire("UNIT_SPELLCAST_SUCCEEDED", "player", guid, id)
+      if CRAFTING.order == "cast first" then fire("TRADE_SKILL_ITEM_CRAFTED_RESULT", result) end
+      fire("BAG_UPDATE_DELAYED")
+    end)
+  end
+end
+
+-- The inbox: INBOX[i] = { sender, subject, money, cod, items = { {itemID, count} or false, ... } (attachment slots),
+-- invoice = { invoiceType, itemName, playerName, bid, buyout, deposit, consignment, count } or nil, read }.
+-- MAIL_INSTANT: the client has emptied the slot before a hook on the take function runs (unchecked which is true).
+INBOX, MAIL_DELAY, MAIL_INSTANT, MAILBOX_OPEN = {}, 0.3, false, false
+ATTACHMENTS_MAX_RECEIVE, ATTACHMENTS_MAX_SEND = 16, 12
+-- The client's subjects of auction house mail (German client; a mail of the auction house without an invoice has one).
+AUCTION_SOLD_MAIL_SUBJECT = AUCTION_SOLD_MAIL_SUBJECT or "Auktion erfolgreich: %s"
+AUCTION_EXPIRED_MAIL_SUBJECT = AUCTION_EXPIRED_MAIL_SUBJECT or "Auktion abgelaufen: %s"
+AUCTION_REMOVED_MAIL_SUBJECT = AUCTION_REMOVED_MAIL_SUBJECT or "Auktion abgebrochen: %s"
+AUCTION_WON_MAIL_SUBJECT = AUCTION_WON_MAIL_SUBJECT or "Auktion gewonnen: %s"
+AUCTION_OUTBID_MAIL_SUBJECT = AUCTION_OUTBID_MAIL_SUBJECT or "Überboten: %s"
+function GetInboxNumItems() return #INBOX, #INBOX end
+function GetInboxHeaderInfo(i)
+  local m = INBOX[i]; if not m then return nil end
+  local count, first = 0, nil
+  for a = 1, ATTACHMENTS_MAX_RECEIVE do local x = m.items and m.items[a]; if x then count = count + 1; first = first or x end end
+  return 133458, nil, m.sender, m.subject, m.money or 0, m.cod or 0, 30, count > 0 and count or nil, m.read or false,
+    false, false, true, false, first and first[2] or nil, first and link(first[1]) or nil
+end
+function GetInboxItem(i, a)
+  local x = INBOX[i] and INBOX[i].items and INBOX[i].items[a]
+  if x then return ITEMS[x[1]] and ITEMS[x[1]][1] or ("Item " .. x[1]), x[1], 134000, x[2], 1, true, false end
+end
+function GetInboxItemLink(i, a) local x = INBOX[i] and INBOX[i].items and INBOX[i].items[a]; return x and link(x[1]) end
+function GetInboxInvoiceInfo(i)
+  local v = INBOX[i] and INBOX[i].invoice
+  if v then return v.invoiceType, v.itemName, v.playerName, v.bid, v.buyout, v.deposit, v.consignment, 0, 0, 0, v.count end
+end
+-- A mail left without money and items goes, as the client deletes it (so later mails move up). The events of a
+-- take are fired when the server answers; with MAIL_INSTANT the mail is emptied at once, the events still come a
+-- moment later (the client fires events between frames, not inside the call).
+local function emptied(m)
+  local left = (m.money or 0) > 0
+  for a = 1, ATTACHMENTS_MAX_RECEIVE do if m.items and m.items[a] then left = true end end
+  if not left then for j, x in ipairs(INBOX) do if x == m then table.remove(INBOX, j) end end end
+end
+local function take(m, attachments, withMoney)
+  local events = {}
+  if withMoney and (m.money or 0) > 0 then
+    local n = m.money; m.money = 0
+    events[#events + 1] = function() changeMoney(n); fire("MAIL_SUCCESS") end
+  end
+  for _, a in ipairs(attachments) do
+    local x = m.items[a]
+    if x then
+      m.items[a] = false
+      events[#events + 1] = function() intoBags(x[1], x[2]); fire("MAIL_SUCCESS", x[1]); fire("BAG_UPDATE_DELAYED") end
+    end
+  end
+  emptied(m)
+  return function() for _, e in ipairs(events) do e() end; fire("MAIL_INBOX_UPDATE") end
+end
+local function serverAnswer(m, attachments, withMoney)
+  if MAIL_INSTANT then C_Timer.After(0, take(m, attachments, withMoney))
+  else C_Timer.After(MAIL_DELAY, function() take(m, attachments, withMoney)() end) end
+end
+function TakeInboxItem(i, a)
+  local m = INBOX[i]; if not (m and m.items and m.items[a]) then return end
+  if (m.cod or 0) > 0 then changeMoney(-m.cod); m.cod = 0 end
+  serverAnswer(m, { a }, false)
+end
+function TakeInboxMoney(i)
+  local m = INBOX[i]; if not (m and (m.money or 0) > 0) then return end
+  serverAnswer(m, {}, true)
+end
+function AutoLootMailItem(i)
+  local m = INBOX[i]; if not m then return end
+  local all = {}
+  for a = 1, ATTACHMENTS_MAX_RECEIVE do all[a] = a end
+  serverAnswer(m, all, true)
+end
+-- Forever's mail frame is opened through the interaction manager (MailInfo, 17); MAIL_CLOSED never fires there.
+function openMailbox()
+  MAILBOX_OPEN = true
+  fire("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", 17); fire("MAIL_SHOW"); fire("MAIL_INBOX_UPDATE")
+end
+function closeMailbox()
+  MAILBOX_OPEN = false
+  fire("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", 17)
+end
+
+-- Sending: SENDMAIL.items (attachment slots, { itemID, count }), money, cod. attachMail(bag, slot) puts a bag's
+-- stack into the next slot. SendMail answers MAIL_SEND_SUCCESS a moment later, or MAIL_FAILED for a receiver the
+-- server does not know (MAIL_NOBODY); postage 30c per attachment, at least 30c.
+SENDMAIL, MAIL_NOBODY, SENT = { items = {}, money = 0, cod = 0 }, { Niemand = true }, {}
+function attachMail(bag, slot)
+  local s = BAGS[bag][slot]
+  for a = 1, ATTACHMENTS_MAX_SEND do
+    if not SENDMAIL.items[a] then SENDMAIL.items[a] = { s[1], s[2] }; BAGS[bag][slot] = false; fire("BAG_UPDATE_DELAYED"); return end
+  end
+end
+function GetSendMailItem(a)
+  local x = SENDMAIL.items[a]
+  if x then return ITEMS[x[1]] and ITEMS[x[1]][1] or ("Item " .. x[1]), x[1], 134000, x[2], 1 end
+end
+function GetSendMailItemLink(a) local x = SENDMAIL.items[a]; return x and link(x[1]) end
+function SetSendMailMoney(n) SENDMAIL.money = n; return true end
+function SetSendMailCOD(n) SENDMAIL.cod = n end
+function GetSendMailMoney() return SENDMAIL.money end
+function GetSendMailCOD() return SENDMAIL.cod end
+function GetSendMailPrice()
+  local n = 0
+  for a = 1, ATTACHMENTS_MAX_SEND do if SENDMAIL.items[a] then n = n + 1 end end
+  return 30 * math.max(1, n)
+end
+function SendMail(to, subject, body)
+  local cost = GetSendMailPrice() + SENDMAIL.money
+  C_Timer.After(MAIL_DELAY, function()
+    if MAIL_NOBODY[to] then fire("MAIL_FAILED"); return end
+    SENT[#SENT + 1] = { to = to, subject = subject, items = SENDMAIL.items, money = SENDMAIL.money, cod = SENDMAIL.cod }
+    SENDMAIL = { items = {}, money = 0, cod = 0 }
+    changeMoney(-cost)
+    fire("MAIL_SEND_SUCCESS")
+  end)
+end
+'''
+
 # Other addons the player has, run after Notes.lua and before BagBoard: Auctionator's public functions (a price for
 # even item IDs, none for odd ones) and its selling tab (not public); a price list when Notes.lua has none.
 OTHER_ADDONS = r'''
@@ -636,6 +820,7 @@ class Game:
         lua.execute(CLIENT)
         lua.execute(WORLD)
         lua.execute(PROGRESS)
+        lua.execute(MAIL_AND_CRAFT)
         g = lua.globals()
         g.NOW, g.BOOT, g.ECHO = self._now, self._boot, self.echo
         g.CHAR.name, g.CHAR.realm = self.name, self.realm
@@ -725,6 +910,41 @@ class Game:
             world[key] = value
         if event:
             self.fire(event)
+
+    # --- crafting and mail (MAIL_AND_CRAFT) ---
+    def craft(self, recipe, count=1):
+        """The profession window's Create button: count casts of recipe (RECIPES), one every CRAFTING.castTime
+        seconds of advance(); CRAFTING.order and .made say how the client reports each."""
+        self._live().globals().C_TradeSkillUI.CraftRecipe(recipe, count)
+
+    def mail_arrives(self, sender, subject="", money=0, items=(), cod=0, invoice=None):
+        """A mail lands on top of the inbox: items a list of (itemID, count) in attachment slots 1, 2, ...;
+        invoice a dict as GetInboxInvoiceInfo gives it (invoiceType, itemName, playerName, bid, buyout, deposit,
+        consignment, count), for auction house mail."""
+        lua = self._live()
+        mail = lua.table(sender=sender, subject=subject, money=money, cod=cod,
+                         items=lua.table(*[lua.table(i, n) for i, n in items]))
+        if invoice:
+            mail.invoice = lua.table(**invoice)
+        lua.globals().table.insert(lua.globals().INBOX, 1, mail)
+        if lua.globals().MAILBOX_OPEN:
+            self.fire("MAIL_INBOX_UPDATE")
+
+    def open_mailbox(self):
+        self._live().globals().openMailbox()
+
+    def close_mailbox(self):
+        """Walking away from the mailbox: on Forever only the interaction frame's hide event, no MAIL_CLOSED."""
+        self._live().globals().closeMailbox()
+
+    def send_mail(self, to, slots=(), money=0, cod=0, subject=""):
+        """Writes a mail with the stacks of the given (bag, slot)s attached and sends it (the Send button)."""
+        g = self._live().globals()
+        for bag, slot in slots:
+            g.attachMail(bag, slot)
+        g.SetSendMailMoney(money)
+        g.SetSendMailCOD(cod)
+        g.SendMail(to, subject, "")
 
     def loot_window(self, slots, fishing=False, from_item=False, autoloot=True):
         """The player's own loot window opens, is looted and closes (LOOT_READY, with autoloot every slot taken at
