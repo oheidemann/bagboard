@@ -411,6 +411,12 @@ end
 -- MAIL_INSTANT: the client has emptied the slot before a hook on the take function runs (unchecked which is true).
 INBOX, MAIL_DELAY, MAIL_INSTANT, MAILBOX_OPEN = {}, 0.3, false, false
 ATTACHMENTS_MAX_RECEIVE, ATTACHMENTS_MAX_SEND = 16, 12
+-- The client's subjects of auction house mail (German client; a mail of the auction house without an invoice has one).
+AUCTION_SOLD_MAIL_SUBJECT = AUCTION_SOLD_MAIL_SUBJECT or "Auktion erfolgreich: %s"
+AUCTION_EXPIRED_MAIL_SUBJECT = AUCTION_EXPIRED_MAIL_SUBJECT or "Auktion abgelaufen: %s"
+AUCTION_REMOVED_MAIL_SUBJECT = AUCTION_REMOVED_MAIL_SUBJECT or "Auktion abgebrochen: %s"
+AUCTION_WON_MAIL_SUBJECT = AUCTION_WON_MAIL_SUBJECT or "Auktion gewonnen: %s"
+AUCTION_OUTBID_MAIL_SUBJECT = AUCTION_OUTBID_MAIL_SUBJECT or "Überboten: %s"
 function GetInboxNumItems() return #INBOX, #INBOX end
 function GetInboxHeaderInfo(i)
   local m = INBOX[i]; if not m then return nil end
@@ -428,37 +434,48 @@ function GetInboxInvoiceInfo(i)
   local v = INBOX[i] and INBOX[i].invoice
   if v then return v.invoiceType, v.itemName, v.playerName, v.bid, v.buyout, v.deposit, v.consignment, 0, 0, 0, v.count end
 end
--- A mail left without money and items goes, as the client deletes it (so later mails move up).
-local function settle(i)
-  local m = INBOX[i]
-  if not m then return end
+-- A mail left without money and items goes, as the client deletes it (so later mails move up). The events of a
+-- take are fired when the server answers; with MAIL_INSTANT the mail is emptied at once, the events still come a
+-- moment later (the client fires events between frames, not inside the call).
+local function emptied(m)
   local left = (m.money or 0) > 0
   for a = 1, ATTACHMENTS_MAX_RECEIVE do if m.items and m.items[a] then left = true end end
-  if not left then table.remove(INBOX, i) end
-  fire("MAIL_INBOX_UPDATE")
+  if not left then for j, x in ipairs(INBOX) do if x == m then table.remove(INBOX, j) end end end
 end
-local function serverAnswer(fn) if MAIL_INSTANT then fn() else C_Timer.After(MAIL_DELAY, fn) end end
-local function takeItem(m, a)
-  local x = m.items[a]; m.items[a] = false
-  intoBags(x[1], x[2]); fire("MAIL_SUCCESS", x[1]); fire("BAG_UPDATE_DELAYED")
+local function take(m, attachments, withMoney)
+  local events = {}
+  if withMoney and (m.money or 0) > 0 then
+    local n = m.money; m.money = 0
+    events[#events + 1] = function() changeMoney(n); fire("MAIL_SUCCESS") end
+  end
+  for _, a in ipairs(attachments) do
+    local x = m.items[a]
+    if x then
+      m.items[a] = false
+      events[#events + 1] = function() intoBags(x[1], x[2]); fire("MAIL_SUCCESS", x[1]); fire("BAG_UPDATE_DELAYED") end
+    end
+  end
+  emptied(m)
+  return function() for _, e in ipairs(events) do e() end; fire("MAIL_INBOX_UPDATE") end
 end
-local function takeMoney(m) local n = m.money or 0; m.money = 0; changeMoney(n); fire("MAIL_SUCCESS") end
+local function serverAnswer(m, attachments, withMoney)
+  if MAIL_INSTANT then C_Timer.After(0, take(m, attachments, withMoney))
+  else C_Timer.After(MAIL_DELAY, function() take(m, attachments, withMoney)() end) end
+end
 function TakeInboxItem(i, a)
   local m = INBOX[i]; if not (m and m.items and m.items[a]) then return end
   if (m.cod or 0) > 0 then changeMoney(-m.cod); m.cod = 0 end
-  serverAnswer(function() takeItem(m, a); for j, x in ipairs(INBOX) do if x == m then settle(j) end end end)
+  serverAnswer(m, { a }, false)
 end
 function TakeInboxMoney(i)
   local m = INBOX[i]; if not (m and (m.money or 0) > 0) then return end
-  serverAnswer(function() takeMoney(m); for j, x in ipairs(INBOX) do if x == m then settle(j) end end end)
+  serverAnswer(m, {}, true)
 end
 function AutoLootMailItem(i)
   local m = INBOX[i]; if not m then return end
-  serverAnswer(function()
-    if (m.money or 0) > 0 then takeMoney(m) end
-    for a = 1, ATTACHMENTS_MAX_RECEIVE do if m.items and m.items[a] then takeItem(m, a) end end
-    for j, x in ipairs(INBOX) do if x == m then settle(j) end end
-  end)
+  local all = {}
+  for a = 1, ATTACHMENTS_MAX_RECEIVE do all[a] = a end
+  serverAnswer(m, all, true)
 end
 -- Forever's mail frame is opened through the interaction manager (MailInfo, 17); MAIL_CLOSED never fires there.
 function openMailbox()
