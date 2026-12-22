@@ -2306,6 +2306,253 @@ function handlers.BAG_UPDATE_DELAYED()
   end
 end
 
+---------------------------------------------------------------------------
+-- Events: quests and progress (docs/stream.md, "Records"): quest accepted, quest handed in with what it paid,
+-- level, reputation, skill and currency, each with the value after. Each kind keeps what it saw last in this
+-- session, so an update from the game that changes nothing records nothing; the first reading of a session
+-- (at login, or the first that gives anything) is only the baseline.
+---------------------------------------------------------------------------
+
+-- Runs fn after the handler an event already has (the scan triggers keep theirs).
+local function alsoOn(event, fn)
+  local before = handlers[event]
+  handlers[event] = function(...)
+    if before then before(...) end
+    pcall(fn, ...)
+  end
+end
+
+local function itemCounts(kind, count)
+  local list = {}
+  for i = 1, (plain(try(count)) or 0) do
+    local _, _, n, _, _, id = try(GetQuestItemInfo, kind, i)
+    id, n = plain(id), plain(n)
+    if type(id) ~= "number" or id == 0 then
+      local link = plain(try(GetQuestItemLink, kind, i))
+      id = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+    end
+    if type(id) == "number" and id > 0 then list[i] = { id = id, n = type(n) == "number" and n or 1 } end
+  end
+  return list
+end
+
+-- The reward panel (QUEST_COMPLETE): what the quest pays, kept until it is handed in.
+local offer
+local function readOffer()
+  local questID = plain(try(GetQuestID))
+  if type(questID) ~= "number" or questID == 0 then offer = nil; return end
+  offer = { quest = questID, xp = plain(try(GetRewardXP)), money = plain(try(GetRewardMoney)),
+    choices = itemCounts("choice", GetNumQuestChoices), items = {}, currencies = {} }
+  local rewards = itemCounts("reward", GetNumQuestRewards)
+  for i = 1, (plain(try(GetNumQuestRewards)) or 0) do
+    if rewards[i] then offer.items[#offer.items + 1] = rewards[i] end
+  end
+  local count = plain(try(GetNumRewardCurrencies)) or 0
+  for i = 1, (type(count) == "number" and count or 0) do
+    local info = C_QuestOffer and try(C_QuestOffer.GetQuestRewardCurrencyInfo, "reward", i)
+    local id, n
+    if type(info) == "table" then
+      id, n = plain(info.currencyID), plain(info.totalRewardAmount) or plain(info.baseRewardAmount)
+    else
+      id = plain(try(GetQuestCurrencyID, "reward", i))
+      n = select(3, try(GetQuestCurrencyInfo, "reward", i))
+      n = plain(n)
+    end
+    if type(id) == "number" and type(n) == "number" then offer.currencies[#offer.currencies + 1] = { id = id, n = n } end
+  end
+end
+
+-- The player takes the reward (choice: the index of the chosen item, 0 for none); the quest is handed in next.
+local function takeReward(choice)
+  if not offer then pcall(readOffer) end
+  if offer then offer.choice = type(choice) == "number" and offer.choices[choice] or nil end
+end
+
+-- QUEST_TURNED_IN(questID, xp, money): one turnin with what the panel offered, the chosen item among the items.
+local function noteTurnIn(questID, xp, money)
+  questID = plain(questID)
+  if type(questID) ~= "number" then return end
+  local fields = { quest = questID, xp = plain(xp), money = plain(money) }
+  local o = offer and offer.quest == questID and offer or nil
+  if o then
+    fields.xp = type(fields.xp) == "number" and fields.xp or o.xp
+    fields.money = type(fields.money) == "number" and fields.money or o.money
+    local items = {}
+    for _, x in ipairs(o.items) do items[#items + 1] = x end
+    if o.choice then items[#items + 1] = o.choice end
+    fields.items = #items > 0 and items or nil
+    fields.choice = o.choice
+    fields.currencies = #o.currencies > 0 and o.currencies or nil
+    offer = nil
+  end
+  recordEvent("turnin", fields)
+end
+
+local function noteAccepted(a, b)
+  -- Forever gives the quest ID alone; older clients (questLogIndex, questID).
+  local questID = plain(type(plain(b)) == "number" and b or a)
+  if type(questID) == "number" and questID > 0 then recordEvent("quest", { quest = questID }) end
+end
+
+-- Level: once per level, whichever of PLAYER_LEVEL_UP (new level) and PLAYER_LEVEL_CHANGED (old, new) comes.
+local lastLevel
+local function noteLevel(level)
+  level = plain(level)
+  if type(level) ~= "number" then level = plain(try(UnitLevel, "player")) end
+  if type(level) ~= "number" or (lastLevel and level <= lastLevel) then return end
+  local first = lastLevel == nil
+  lastLevel = level
+  if not first then recordEvent("level", { level = level }) end
+end
+
+-- Reputation: the standing of every faction read and compared with the last one seen (not the chat text). By index
+-- for the list, by ID for factions seen before (a collapsed header hides them from the list).
+local repSeen
+local function factionFields(data)
+  if type(data) ~= "table" or plain(data.isHeader) and not plain(data.isHeaderWithRep) then return nil end
+  local id, value = plain(data.factionID), plain(data.currentStanding)
+  if type(id) ~= "number" or id == 0 or type(value) ~= "number" then return nil end
+  local reaction, low, high = plain(data.reaction), plain(data.currentReactionThreshold), plain(data.nextReactionThreshold)
+  local f = { faction = id, name = plain(data.name), value = value, standing = reaction }
+  if type(reaction) == "number" then f.label = plain(_G["FACTION_STANDING_LABEL" .. reaction]) end
+  if type(low) == "number" then f.progress = value - low end
+  if type(low) == "number" and type(high) == "number" then f.of = high - low end
+  return f
+end
+local function noteReputation(onlyID)
+  if not C_Reputation then return end
+  local now, baseline = {}, repSeen == nil
+  if not baseline and type(plain(onlyID)) == "number" then
+    now[onlyID] = factionFields(try(C_Reputation.GetFactionDataByID, onlyID))
+  else
+    for i = 1, (plain(try(C_Reputation.GetNumFactions)) or 0) do
+      local f = factionFields(try(C_Reputation.GetFactionDataByIndex, i))
+      if f then now[f.faction] = f end
+    end
+    for id in pairs(repSeen or {}) do
+      if not now[id] then now[id] = factionFields(try(C_Reputation.GetFactionDataByID, id)) end
+    end
+  end
+  if baseline then
+    if next(now) == nil then return end      -- nothing read yet: the next reading is the baseline
+    repSeen = {}
+  end
+  for id, f in pairs(now) do
+    local before = repSeen[id]
+    if not baseline and before ~= f.value then
+      if before then f.amount = f.value - before else f.new = true end
+      recordEvent("rep", f)
+    end
+    repSeen[id] = f.value
+  end
+end
+
+-- Skills: rank and maximum of every skill line, compared with the last ones seen. C_SkillInfo gives the skill line
+-- ID; the older functions only the name.
+local skillSeen
+local function readSkills()
+  local list = {}
+  if C_SkillInfo and C_SkillInfo.GetSkillLineInfo then
+    for i = 1, (plain(try(C_SkillInfo.GetNumSkillLines)) or 0) do
+      local s = try(C_SkillInfo.GetSkillLineInfo, i)
+      if type(s) == "table" and not plain(s.isHeader) and type(plain(s.name)) == "string" then
+        local id = plain(s.skillID)
+        list[#list + 1] = { skill = type(id) == "number" and id > 0 and id or nil, name = plain(s.name),
+          rank = plain(s.rank), max = plain(s.maxRank) }
+      end
+    end
+  end
+  if #list == 0 and GetSkillLineInfo then
+    for i = 1, (plain(try(GetNumSkillLines)) or 0) do
+      local name, isHeader, _, rank, _, _, maxRank = try(GetSkillLineInfo, i)
+      if type(plain(name)) == "string" and not plain(isHeader) then
+        list[#list + 1] = { name = plain(name), rank = plain(rank), max = plain(maxRank) }
+      end
+    end
+  end
+  return list
+end
+local function noteSkills()
+  local list = readSkills()
+  if #list == 0 then return end
+  local baseline = skillSeen == nil
+  skillSeen = skillSeen or {}
+  for _, s in ipairs(list) do
+    local key = s.skill or s.name
+    local before = skillSeen[key]
+    if not baseline and (not before or before.rank ~= s.rank or before.max ~= s.max) then
+      local fields = { skill = s.skill, name = s.name, rank = s.rank, max = s.max }
+      if before and type(s.rank) == "number" and type(before.rank) == "number" then fields.amount = s.rank - before.rank end
+      if not before then fields.new = true end
+      recordEvent("skill", fields)
+    end
+    skillSeen[key] = { rank = s.rank, max = s.max }
+  end
+end
+
+-- Currencies (Merchant's Favor is 3402): the amount of each, compared with the last one seen. The update names the
+-- currency and its change, or nothing (then every currency is read again).
+local currencySeen = {}
+local function currencyAmount(id)
+  local info = C_CurrencyInfo and try(C_CurrencyInfo.GetCurrencyInfo, id)
+  return type(info) == "table" and plain(info.quantity) or nil, type(info) == "table" and plain(info.name) or nil
+end
+local function currencyList()
+  local ids = { [3402] = true }
+  if not C_CurrencyInfo then return ids end
+  for i = 1, (plain(try(C_CurrencyInfo.GetCurrencyListSize)) or 0) do
+    local info = try(C_CurrencyInfo.GetCurrencyListInfo, i)
+    if type(info) == "table" and not plain(info.isHeader) then
+      local id = plain(info.currencyID)
+      if type(id) ~= "number" then
+        local link = plain(try(C_CurrencyInfo.GetCurrencyListLink, i))
+        id = type(link) == "string" and plain(try(C_CurrencyInfo.GetCurrencyIDFromLink, link)) or nil
+      end
+      if type(id) == "number" then ids[id] = true end
+    end
+  end
+  return ids
+end
+local function noteCurrency(id, amount, change, baseline)
+  local name
+  if type(amount) ~= "number" then amount, name = currencyAmount(id) else _, name = currencyAmount(id) end
+  if type(amount) ~= "number" then return end
+  local before = currencySeen[id]
+  if before == nil and not baseline and type(change) == "number" and change ~= 0 then before = amount - change end
+  currencySeen[id] = amount
+  if baseline or before == nil or before == amount then return end
+  recordEvent("currency", { currency = id, name = name, change = amount - before, amount = amount })
+end
+local function noteCurrencies(id, amount, change)
+  id, amount, change = plain(id), plain(amount), plain(change)
+  if type(id) == "number" then return noteCurrency(id, amount, change) end
+  for each in pairs(currencyList()) do noteCurrency(each, nil, nil, currencySeen[each] == nil) end
+  for each in pairs(currencySeen) do noteCurrency(each) end
+end
+
+-- The baselines of the session: what is there at login is no event.
+local function progressBaseline()
+  lastLevel, repSeen, skillSeen, currencySeen, offer = nil, nil, nil, {}, nil
+  noteLevel()
+  pcall(noteReputation)
+  pcall(noteSkills)
+  for id in pairs(currencyList()) do noteCurrency(id, nil, nil, true) end
+end
+
+alsoOn("PLAYER_LOGIN", progressBaseline)
+alsoOn("QUEST_ACCEPTED", noteAccepted)
+alsoOn("QUEST_COMPLETE", readOffer)
+alsoOn("QUEST_TURNED_IN", noteTurnIn)
+alsoOn("PLAYER_LEVEL_UP", noteLevel)
+alsoOn("PLAYER_LEVEL_CHANGED", function(_, new) noteLevel(new) end)
+alsoOn("UPDATE_FACTION", noteReputation)
+alsoOn("FACTION_STANDING_CHANGED", function(id) noteReputation(id) end)
+alsoOn("SKILL_LINES_CHANGED", noteSkills)
+alsoOn("CURRENCY_DISPLAY_UPDATE", noteCurrencies)
+if hooksecurefunc and GetQuestReward then
+  pcall(hooksecurefunc, "GetQuestReward", function(choice) pcall(takeReward, choice) end)
+end
+
 frame:SetScript("OnEvent", function(_, event, ...)
   local h = handlers[event]
   if h then h(...) end
