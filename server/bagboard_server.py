@@ -830,6 +830,10 @@ RECS_COUNT = 0          # goes up whenever REASONS may have changed; the page as
 REASONS = {}            # {character: {item id: why its decision is recommended}}, for the page's tooltips
 GAME_LOCK = threading.Lock()
 GAME_NOW = None         # the game data as last merged, a GameState; None before the first look
+# What the addon keeps in BagBoardDB only for the events, not for the board: the events kept for the journal
+# (events, take_snapshot_events()) and a flight not landed yet (flights, so that a new session finishes it). /data,
+# its version and the recommendations leave them out.
+NOT_BOARD = ("events", "flights")
 SNAPSHOT = (None, None) # the saved file as last read: ((path, mtime), BagBoardDB)
 
 
@@ -889,10 +893,8 @@ def game_state():
         merged, stale = merge_state(db, latest)
         if stale and STREAM:
             STREAM.forget(stale)
-        if isinstance(merged, dict) and "events" in merged:
-            # The events the addon keeps for the journal (take_snapshot_events(), from snapshot) are not the
-            # board's: /data, its version and the recommendations stay as they are without them.
-            merged = {k: v for k, v in merged.items() if k != "events"}
+        if isinstance(merged, dict) and any(k in merged for k in NOT_BOARD):
+            merged = {k: v for k, v in merged.items() if k not in NOT_BOARD}
         # Every store entry of a known kind is either in use (newer than the snapshot) or stale (merge_state()).
         live = sum(1 for entry in latest.values() if entry.get("type") in KINDS) - len(stale)
         GAME_NOW = GameState(key, merged, live=live, snapshot=db)

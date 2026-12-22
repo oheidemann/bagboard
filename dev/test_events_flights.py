@@ -8,6 +8,8 @@ binding the hearthstone (the inn), dying (where, and the corpse) and being alive
 The tests drive the mocked game the way the player plays and look only at what the helper serves (/events, /now)
 and at what it journals.
 """
+import re
+import time
 import unittest
 
 from test_stream_events import NO_PRICES, EventTest
@@ -127,6 +129,23 @@ class Flights(FlightTest):
         self.game.run(NO_PRICES)
         self.game.advance(301)
         self.assertEqual(len(self.events(self.helper, "?type=land")), 1)
+
+
+class BoardData(FlightTest):
+    def test_a_flight_kept_for_after_a_reload_changes_neither_the_board_data_nor_its_version(self):
+        self.take_off()
+        self.game.advance(60)
+        self.game.logout()                      # in the air: the saved file keeps the flight for the next session
+        text = self.scratch.saved_text()
+        self.assertIn('["flights"]', text)
+        served = self.helper.wait_for(lambda: self.helper.get("/data")["db"] and self.helper.get("/data"))
+        self.assertNotIn("flights", served["db"])
+        without = re.sub(r'\["flights"\] = \{\n(?:[^\n]*\n)*?\},\n\},\n', "", text, count=1)
+        self.assertNotIn('["flights"]', without)
+        self.scratch.write_saved_text(without)  # the same saved file without the flight
+        self.helper.wait_for(lambda: self.helper.get("/mtime")["mtime"] != 0)
+        time.sleep(2.5)                         # the helper's watcher looks every two seconds
+        self.assertEqual(self.helper.get("/data"), served)
 
 
 class NowOnAFlight(FlightTest):

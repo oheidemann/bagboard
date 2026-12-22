@@ -147,7 +147,8 @@ class ServedData(RigTest):
     def test_served_data_is_what_the_page_parser_reads(self):
         served = self.helper.get("/data")
         parsed = page_parser_result(self.scratch.saved())
-        parsed.pop("events", None)      # the events the addon keeps for the journal are not served to the board
+        for kept in ("events", "flights"):  # what the addon keeps for the events only is not served to the board
+            parsed.pop(kept, None)
         self.assertEqual(served["db"], parsed)
 
     def test_data_carries_the_version_the_poll_signal_names(self):

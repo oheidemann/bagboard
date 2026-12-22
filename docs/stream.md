@@ -210,7 +210,8 @@ state comes from readings and facts alone; events are journaled for the agent an
   reached the file), and the log reader does not journal again an event the snapshot brought first. The store's
   sessions (highest seq, gaps) are not changed by the snapshot's events.
 - `/events` and `/now` serve them exactly like streamed ones: the line's `read` and `from` are left out.
-- `/data` and its `version` leave `BagBoardDB.events` out (`game_state()`); the board never needs them.
+- `/data` and its `version` leave `BagBoardDB.events` out, and `BagBoardDB.flights` (a flight not landed yet, kept
+  so that a new session finishes it) as well (`NOT_BOARD`, `game_state()`); the board never needs them.
 
 ### GET /events
 
