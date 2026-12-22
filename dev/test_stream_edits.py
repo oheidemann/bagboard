@@ -98,7 +98,8 @@ class EditsArriveWithinSeconds(StreamTest):
         self.game.advance(2)
         self.arrives(helper, "4865", "keep")
         helper.patch("/notes", [{"char": KEY, "id": "4865", "d": "forever"}])
-        journal = self.journal()
+        # The helper writes the notes before the journal.
+        journal = helper.wait_for(lambda: self.edits_journaled() and self.journal())
         helper.stop()
         # The stop came after the notes and the journal were written, before the store was: its old copy is left.
         self.scratch.write_data("bagboard-stream.json", json.dumps(store))
@@ -199,7 +200,9 @@ class OnlyItsOwnLines(StreamTest):
             f.write(("12/20 12:56:11.712  [N][Lua] " + self.record(
                 93, "edit", '{"c":"%s","id":2589,"d":"toss","at":%d}' % (KEY, now)) + "\r\n").encode("utf-8"))
         self.arrives(self.helper, "2589", "toss")
-        types = [(r["seq"], r["type"]) for r in self.journal()]
+        # The helper writes the notes before the journal.
+        types = self.helper.wait_for(lambda: [(r["seq"], r["type"]) for r in self.journal()
+                                              if r["seq"] == 93] and [(r["seq"], r["type"]) for r in self.journal()])
         self.assertIn((91, "weather"), types)
         self.assertIn((93, "edit"), types)
         self.assertNotIn(90, [seq for seq, _ in types])
