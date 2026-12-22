@@ -83,6 +83,17 @@ for the format.
 - **Journal**: `data/bagboard-journal-YYYY-MM.jsonl` (the month it was read). Each new record is one JSON line:
   `{"read": epoch seconds, "session", "seq", "type", "char", "at", "data": the payload}`, and `"from": "snapshot"`
   for an event taken from the saved file. Records of unknown types are journaled too. It stays in the personal data folder: never published, never sent anywhere.
+- **Thinning** (`thin_journals()`): once a month is over (local time, as the files are named), the helper rewrites
+  that month's file keeping every event, edit, `start` and `end` and every fact (`price`), and of the readings (the
+  units of `KINDS`, `char` and `bank`) the last of each unit per session in every 10 minutes (slots of 600 seconds
+  of epoch time, by the reading's `at`), so also the session's last. Kept lines stay as they were, in their order;
+  an event is kept whatever its origin (stream or snapshot), so `/events` answers the same before and after. The
+  current month is never thinned. It runs at the helper's start, before requests are answered, and then every hour
+  (`watch_journal()`). The new file is written next to the old one (`.thinning`) and put in its place; a failed
+  rewrite leaves the old file and is tried again at the next look. A thinned month keeps one reading per unit and
+  slot, so thinning it again drops nothing; `data/bagboard-journal-thinned.json` (`{"version": 1, "files": {name:
+  {"size", "mtime"}}}`) names the files thinned, which are not read again unless they changed. A 330 MB month
+  thins in about half a second (measured on a made-up file).
 - **Store**: `data/bagboard-stream.json`: `{"version": 1, "sessions": {session: {"char", "seq": highest seen, "read":
   last read, "start", "addon", "build", "end": seq of the end record, "last": the end record's `last`, "gaps"}},
   "latest": {key: {"type", "addr", "at", "session", "seq", "value"}}, "journal": {"file", "size"}}`. A session
